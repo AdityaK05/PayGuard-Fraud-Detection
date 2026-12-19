@@ -197,9 +197,11 @@ async def root():
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Detailed health check."""
+    from src.transactions.service import TransactionService
+    models_loaded = TransactionService._predictor is not None
     return {
-        "status": "healthy",
+        "status": "healthy" if models_loaded else "degraded",
         "database": "connected",
-        "ml_models": "loaded",
+        "ml_models": "loaded" if models_loaded else "not_loaded",
         "version": settings.APP_VERSION,
     }
