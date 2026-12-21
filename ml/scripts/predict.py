@@ -31,7 +31,7 @@ class PredictionResult:
     feature_contributions: Optional[dict] = None
 
 class FraudPredictor:
-    def __init__(self, preprocessor, feature_engineer, iso_model, xgb_model, feature_columns, model_version="2.0.0", block_threshold=DEFAULT_BLOCK_THRESHOLD):
+    def __init__(self, preprocessor, feature_engineer, iso_model, xgb_model, feature_columns, model_version="2.1.0", block_threshold=DEFAULT_BLOCK_THRESHOLD):
         self.preprocessor = preprocessor
         self.feature_engineer = feature_engineer
         self.iso_model = iso_model

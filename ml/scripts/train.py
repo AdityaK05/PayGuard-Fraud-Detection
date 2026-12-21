@@ -37,17 +37,25 @@ def main():
     feature_columns = list(X.columns) + ["anomaly_score"]
     joblib.dump(feature_columns, os.path.join(models_dir, "feature_columns.pkl"))
     
-    # Train/Test Split
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+    # Proper Train / Validation / Test split (70% / 10% / 20%) so test set is truly held out
+    X_train_full, X_test, y_train_full, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_train_full, y_train_full, test_size=0.125, random_state=42, stratify=y_train_full
+    )
     
     print("Training Isolation Forest...")
     iso = IsolationForest(contamination=0.03, random_state=42, n_jobs=-1)
     iso.fit(X_train)
     joblib.dump(iso, os.path.join(models_dir, "IsolationForest.pkl"))
     
-    print("Adding anomaly score to train data...")
+    print("Adding anomaly score to train/val/test data...")
     X_train_enriched = X_train.copy()
     X_train_enriched["anomaly_score"] = iso.decision_function(X_train)
+    
+    X_val_enriched = X_val.copy()
+    X_val_enriched["anomaly_score"] = iso.decision_function(X_val)
     
     X_test_enriched = X_test.copy()
     X_test_enriched["anomaly_score"] = iso.decision_function(X_test)
@@ -59,21 +67,23 @@ def main():
     scale_pos_weight = neg / pos if pos > 0 else 1.0
     
     clf = xgb.XGBClassifier(
-        n_estimators=100,
+        n_estimators=200,
         learning_rate=0.05,
-        max_depth=5,  
-        reg_alpha=5, # Reduced L1 regularization to prevent underfitting
-        reg_lambda=5, # Reduced L2 regularization to prevent underfitting
-        subsample=0.8, # Subsample to prevent relying on specific rows
-        colsample_bytree=0.8, # Prevent relying on single features (like time)
+        max_depth=4,
+        min_child_weight=5,
+        reg_alpha=8,
+        reg_lambda=10,
+        subsample=0.8,
+        colsample_bytree=0.7,
         scale_pos_weight=scale_pos_weight,
         random_state=42,
         n_jobs=-1,
-        early_stopping_rounds=10
+        early_stopping_rounds=15,
+        eval_metric="logloss",
     )
     clf.fit(
         X_train_enriched, y_train,
-        eval_set=[(X_test_enriched, y_test)],
+        eval_set=[(X_val_enriched, y_val)],
         verbose=False
     )
     joblib.dump(clf, os.path.join(models_dir, "XGBoost.pkl"))
@@ -88,7 +98,7 @@ def main():
         "recall": float(recall_score(y_test, y_pred)),
         "f1_score": float(f1_score(y_test, y_pred)),
         "roc_auc": float(roc_auc_score(y_test, y_prob)),
-        "model_version": "2.0.0"
+        "model_version": "2.1.0"
     }
     
     with open(os.path.join(models_dir, "training_metrics.json"), "w") as f:

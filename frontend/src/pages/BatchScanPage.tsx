@@ -248,40 +248,133 @@ export default function BatchScanPage() {
         }
         const arrayBuffer = await file.arrayBuffer()
         const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
-        let fullText = ""
+
+        // Reconstruct visual rows using Y coordinates so keywords & numbers stay isolated per transaction
+        const visualRows: string[] = []
         for (let i = 1; i <= pdf.numPages; i++) {
           const page = await pdf.getPage(i)
           const textContent = await page.getTextContent()
-          fullText += textContent.items.map((item: any) => item.str).join(" ") + "\n"
-        }
-        // Extract amounts with contextual inference
-        const amountPattern = /(?:₹|Rs\.?|INR|\$)?\s*([\d,]+\.?\d*)/gi
-        let lineIdx = 0
-        for (const line of fullText.split("\n")) {
-          const matches = [...line.matchAll(amountPattern)]
-          for (const m of matches) {
-            const cleanStr = (m[1] || "").replace(/,/g, "")
-            const amt = parseFloat(cleanStr)
-            if (amt > 0 && amt < 10000000) {
-              const lower = line.toLowerCase()
-              const isHigh = amt >= 45000 || lower.includes("dubai") || lower.includes("crypto") || lower.includes("intl")
-              const d = new Date()
-              d.setHours(isHigh ? 2 + Math.floor(Math.random() * 3) : 10 + Math.floor(Math.random() * 10), Math.floor(Math.random() * 59), 0, 0)
+          const rowBuckets: { y: number; items: { x: number; str: string }[] }[] = []
 
-              transactions.push({
-                ...DEFAULT_VALUES,
-                amount: amt,
-                payment_type: isHigh ? "ecommerce" : (amt > 15000 ? "p2p" : "p2m"),
-                merchant_category: isHigh ? "electronics" : (amt < 800 ? "food" : (amt < 3000 ? "grocery" : (amt < 10000 ? "retail" : "travel"))),
-                location_city: isHigh ? "Dubai / Foreign" : "Mumbai",
-                device_type: isHigh ? "web" : "android",
-                os_type: isHigh ? "windows" : "android_14",
-                ip_address: isHigh ? "185.220.10.5" : `103.21.${lineIdx % 20}.1`,
-                timestamp: new Date(d.getTime() - lineIdx * 1800000).toISOString(),
-              })
-              lineIdx++
+          for (const item of textContent.items as any[]) {
+            if (!item || typeof item.str !== "string" || !item.str.trim()) continue
+            const y = Math.round((item.transform?.[5] ?? 0) / 4) * 4
+            const x = item.transform?.[4] ?? 0
+            let bucket = rowBuckets.find((b) => Math.abs(b.y - y) <= 4)
+            if (!bucket) {
+              bucket = { y, items: [] }
+              rowBuckets.push(bucket)
+            }
+            bucket.items.push({ x, str: item.str.trim() })
+          }
+
+          rowBuckets.sort((a, b) => b.y - a.y)
+          for (const bucket of rowBuckets) {
+            bucket.items.sort((a, b) => a.x - b.x)
+            visualRows.push(bucket.items.map((it) => it.str).join(" | "))
+          }
+        }
+
+        const monthMap: Record<string, number> = {
+          jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+          jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+        }
+
+        const inferCategory = (desc: string): string => {
+          if (/crypto|digital asset|bitcoin|ethereum|web3/.test(desc)) return "crypto"
+          if (/jewel|gold|geneva|luxury watch/.test(desc)) return "jewellery"
+          if (/swiggy(?!.*instamart)|zomato|food|restaurant|cafe|dining/.test(desc)) return "food_delivery"
+          if (/dmart|bigbasket|instamart|zepto|reliance fresh|reliance smart|more supermarket|grocery|freshtohome|stores/.test(desc)) return "grocery"
+          if (/electric|bescom|airtel|jio|bsnl|broadband|fiber|recharge|postpaid|bill|tax|bbmp/.test(desc)) return "utilities"
+          if (/fuel|petrol|diesel|indian oil|shell|hpcl|bpcl/.test(desc)) return "fuel"
+          if (/uber|ola|metro|bmrcl|flight|travel|irctc|indigo/.test(desc)) return "travel"
+          if (/apollo|pharmacy|hospital|medical|health|clinic/.test(desc)) return "healthcare"
+          if (/myntra|fashion|apparel|clothing/.test(desc)) return "fashion"
+          if (/netflix|bookmyshow|google play|cult\.fit|entertainment|spotify|prime/.test(desc)) return "entertainment"
+          if (/amazon|flipkart|ikea|decathlon|urban company|shopping|wire|international/.test(desc)) return "electronics"
+          return "general"
+        }
+
+        // Only match explicit currency-prefixed amounts or decimal monetary values (never dates/years/account numbers)
+        const currencyAmountRe = /(?:₹|Rs\.?|INR|\$)\s*([\d,]+(?:\.\d{1,2})?)/i
+        const decimalAmountRe = /\b(\d{1,3}(?:,\d{2,3})*\.\d{2})\b/
+        const dateTimeRe = /\b(\d{1,2})[-/]([A-Za-z]{3}|\d{1,2})[-/](\d{4})\s+(\d{1,2}):(\d{2})\b/
+
+        for (let idx = 0; idx < visualRows.length; idx++) {
+          const rawRow = visualRows[idx]
+          const lower = rawRow.toLowerCase()
+
+          // Skip headers, footers, account metadata, and notes
+          if (
+            lower.includes("transaction history") ||
+            lower.includes("statement period") ||
+            lower.includes("account number") ||
+            lower.includes("merchant / description") ||
+            lower.includes("currency") ||
+            lower.includes("mock / synthetic")
+          ) {
+            continue
+          }
+
+          const amtMatch = rawRow.match(currencyAmountRe) || rawRow.match(decimalAmountRe)
+          if (!amtMatch) continue
+
+          const amt = parseFloat((amtMatch[1] || "").replace(/,/g, ""))
+          if (isNaN(amt) || amt <= 0 || amt >= 10000000) continue
+
+          const parts = rawRow.split("|").map((p) => p.trim()).filter(Boolean)
+          const descRaw = parts.length >= 3 ? parts[1] : rawRow
+          const modeRaw = (parts.length >= 3 ? parts[2] : "").toLowerCase()
+          const descLower = descRaw.toLowerCase()
+
+          // Extract actual transaction timestamp when present
+          let txTimestamp = new Date().toISOString()
+          const dtMatch = rawRow.match(dateTimeRe)
+          if (dtMatch) {
+            const day = parseInt(dtMatch[1], 10)
+            const monToken = dtMatch[2].toLowerCase()
+            const month = monToken in monthMap ? monthMap[monToken] : parseInt(monToken, 10) - 1
+            const year = parseInt(dtMatch[3], 10)
+            const hour = parseInt(dtMatch[4], 10)
+            const minute = parseInt(dtMatch[5], 10)
+            const parsedDate = new Date(Date.UTC(year, month, day, hour, minute, 0))
+            if (!isNaN(parsedDate.getTime())) {
+              txTimestamp = parsedDate.toISOString()
             }
           }
+
+          const isInternational = /international|wire|geneva|milan|dubai|foreign|offshore|pacific mercantile|northstar/.test(descLower) || modeRaw === "wire"
+          const isCrypto = /crypto|digital asset/.test(descLower)
+          const isSuspiciousRow = isInternational || isCrypto || amt >= 100000
+
+          const paymentType = modeRaw === "upi"
+            ? (isCrypto ? "ecommerce" : "p2m")
+            : modeRaw === "wire"
+              ? "p2p"
+              : modeRaw === "card"
+                ? (isSuspiciousRow ? "ecommerce" : "p2m")
+                : (amt > 15000 ? "p2p" : "p2m")
+
+          const merchantId = descRaw
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "")
+            .slice(0, 24) || DEFAULT_VALUES.merchant_id
+
+          transactions.push({
+            ...DEFAULT_VALUES,
+            amount: amt,
+            payment_type: paymentType,
+            merchant_category: inferCategory(descLower),
+            merchant_id: merchantId,
+            location_city: isInternational ? "Dubai / Foreign" : "Bangalore",
+            location_lat: isInternational ? 25.2048 : 12.9716,
+            location_lng: isInternational ? 55.2708 : 77.5946,
+            device_type: isSuspiciousRow ? "web" : "android",
+            os_type: isSuspiciousRow ? "windows" : "android_14",
+            ip_address: isSuspiciousRow ? "185.220.10.5" : `103.21.${idx % 20}.1`,
+            timestamp: txTimestamp,
+          })
         }
       } else {
         setError(`Unsupported file format .${ext}. Please upload a CSV or PDF file.`)

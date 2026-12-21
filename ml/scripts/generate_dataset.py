@@ -25,7 +25,7 @@ import pandas as pd
 # Constants
 # ---------------------------------------------------------------------------
 SEED = 42
-NUM_TRANSACTIONS = 10_000
+NUM_TRANSACTIONS = 15_000
 FRAUD_RATE = 0.05
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "datasets")
 OUTPUT_FILE = os.path.join(OUTPUT_DIR, "upi_transactions.csv")
@@ -116,36 +116,47 @@ def _generate_legitimate_transaction(
     category = random.choice(MERCHANT_CATEGORIES)
     mean_val, max_val = CATEGORY_LIMITS.get(category, (2000, 20000))
     
-    # Scale lognormal based on category mean
-    mu = np.log(mean_val) - 0.5
-    amount = round(np.random.lognormal(mean=mu, sigma=1.0), 2)
-    amount = min(amount, float(max_val)) 
+    # Realistic Indian UPI amount distribution:
+    # ~25% everyday small payments (Rs. 5 - Rs. 500: chai, snacks, auto, recharge, micro P2P)
+    # ~75% category-scaled lognormal payments
+    if random.random() < 0.25 and category not in ("real_estate", "jewellery", "crypto"):
+        amount = round(random.uniform(5.0, 500.0), 2)
+    else:
+        mu = np.log(mean_val) - 0.5
+        amount = round(np.random.lognormal(mean=mu, sigma=1.0), 2)
+        amount = max(10.0, min(amount, float(max_val)))
 
-    # Legitimate transactions happen at all hours, with a slight peak during the day
+    # Legitimate transactions happen at all hours, peaking during the day
     if random.random() < 0.20:
-        hour = random.randint(0, 23)  # 20% completely random time (including late night)
+        hour = random.randint(0, 23)
     else:
         hour = int(np.random.normal(loc=14, scale=4))
         hour = max(0, min(hour, 23))
-        
+
     timestamp = base_time + timedelta(
         days=random.randint(0, 89),
         hours=hour,
         minutes=random.randint(0, 59),
         seconds=random.randint(0, 59),
     )
-    
-    # Consistent IP and Device based on user_idx
-    np.random.seed(user_idx)
-    user_ip = _generate_ip()
-    user_device = random.choice(DEVICE_TYPES[:2])
-    user_os = random.choice(OS_TYPES[:4])
-    np.random.seed() # reset seed
-    
-    # 95% chance of normal device, 5% chance they use an unusual device (web/feature phone)
-    device_val = user_device if random.random() < 0.95 else random.choice(DEVICE_TYPES)
-    os_val = user_os if random.random() < 0.95 else random.choice(OS_TYPES)
-    ip_val = user_ip if random.random() < 0.95 else _generate_ip()
+
+    # Consistent IP and Device per user, with realistic overlap (15% web/desktop usage)
+    rng = random.Random(user_idx)
+    user_ip = f"{rng.choice([103, 106, 117, 122, 157, 182, 203])}.{rng.randint(0,255)}.{rng.randint(0,255)}.{rng.randint(1,254)}"
+    user_device = rng.choice(["android", "ios", "android", "ios", "web"])
+    user_os = rng.choice(["android_13", "android_14", "ios_17", "ios_18", "windows"])
+
+    device_val = user_device if random.random() < 0.85 else random.choice(DEVICE_TYPES)
+    os_val = user_os if random.random() < 0.85 else random.choice(OS_TYPES)
+    ip_val = user_ip if random.random() < 0.90 else _generate_ip()
+
+    # Realistic metro spread (±0.25 deg) with occasional domestic travel (5%)
+    if random.random() < 0.05:
+        lat_off = np.random.uniform(-3.0, 3.0)
+        lng_off = np.random.uniform(-3.0, 3.0)
+    else:
+        lat_off = np.random.normal(0, 0.12)
+        lng_off = np.random.normal(0, 0.12)
 
     return {
         "transaction_id": f"TXN{tx_id:06d}",
@@ -155,8 +166,8 @@ def _generate_legitimate_transaction(
         "merchant_category": category,
         "merchant_id": _generate_merchant_id(),
         "location_city": city_name,
-        "location_lat": round(lat + np.random.normal(0, 0.01), 6),
-        "location_lng": round(lng + np.random.normal(0, 0.01), 6),
+        "location_lat": round(lat + lat_off, 6),
+        "location_lng": round(lng + lng_off, 6),
         "timestamp": timestamp,
         "payment_type": random.choice(PAYMENT_TYPES),
         "device_type": device_val,
@@ -181,26 +192,39 @@ def _generate_fraudulent_transaction(
       - High-risk merchants
     """
     city_name, lat, lng = random.choice(CITIES)
-    lat_offset = np.random.uniform(2.0, 5.0) * random.choice([-1, 1])
-    lng_offset = np.random.uniform(2.0, 5.0) * random.choice([-1, 1])
+    # Realistic fraud location spread (mostly remote, 25% local takeover)
+    if random.random() < 0.25:
+        lat_offset = np.random.normal(0, 0.2)
+        lng_offset = np.random.normal(0, 0.2)
+    else:
+        lat_offset = np.random.uniform(1.0, 5.0) * random.choice([-1, 1])
+        lng_offset = np.random.uniform(1.0, 5.0) * random.choice([-1, 1])
 
-    # Fraud happens uniformly at ANY hour. The model MUST NOT rely purely on time.
-    hour = random.randint(0, 23)
-    
-    category = random.choice(["jewellery", "real_estate", "gaming", "electronics", "charity", "crypto", "betting", "grocery"])
+    # Fraud skews slightly toward late night (40%) but occurs at all hours
+    if random.random() < 0.40:
+        hour = random.choice([23, 0, 1, 2, 3, 4])
+    else:
+        hour = random.randint(0, 23)
+
+    category = random.choice(["jewellery", "real_estate", "gaming", "electronics", "charity", "crypto", "betting", "grocery", "travel"])
     _, max_val = CATEGORY_LIMITS.get(category, (2000, 20000))
 
-    # Fraud amounts
-    if random.random() < 0.70:
-        # Fraudsters either exceed the max category bound wildly (e.g. 80k for grocery)
+    # Realistic fraud amounts (avoid making small amounts automatically look fraudulent!)
+    roll = random.random()
+    if roll < 0.65:
+        # High-value anomalies exceeding category limits
         if random.random() < 0.5:
-            amount = round(np.random.uniform(max_val * 2, max_val * 10), 2)
+            amount = round(np.random.uniform(max_val * 2, max_val * 8), 2)
         else:
-            amount = round(np.random.lognormal(mean=9.0, sigma=1.2), 2)
-        amount = min(amount, 5_000_000.0) # Massive outliers
+            amount = round(np.random.lognormal(mean=10.5, sigma=1.1), 2)
+        amount = min(amount, 5_000_000.0)
+    elif roll < 0.95:
+        # Mid-to-high blended fraud
+        amount = round(np.random.uniform(5_000.0, 80_000.0), 2)
     else:
-        amount = round(np.random.uniform(1.0, 50.0), 2) # Pinging with small amounts
-        
+        # Rare micro-probe testing (5% of fraud instead of 30%)
+        amount = round(np.random.uniform(1.0, 50.0), 2)
+
     timestamp = base_time + timedelta(
         days=random.randint(0, 89),
         hours=hour,
@@ -208,10 +232,9 @@ def _generate_fraudulent_transaction(
         seconds=random.randint(0, 59),
     )
 
-    # Fraudsters often use web interfaces, emulators, or feature phones (account takeover)
-    # But 40% of the time they use normal devices to blend in
-    device_choices = DEVICE_TYPES[2:] if random.random() < 0.60 else DEVICE_TYPES[:2]
-    os_choices = OS_TYPES[4:] if random.random() < 0.60 else OS_TYPES[:4]
+    # 50% unusual device/OS, 50% normal mobile to prevent brittle device overfitting
+    device_choices = DEVICE_TYPES[2:] if random.random() < 0.50 else DEVICE_TYPES[:2]
+    os_choices = OS_TYPES[4:] if random.random() < 0.50 else OS_TYPES[:4]
 
     return {
         "transaction_id": f"TXN{tx_id:06d}",
