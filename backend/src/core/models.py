@@ -47,9 +47,9 @@ class User(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     # Relationships
-    transactions = relationship("Transaction", back_populates="user", lazy="selectin")
-    sessions = relationship("Session", back_populates="user", lazy="selectin")
-    alerts = relationship("Alert", back_populates="user", lazy="selectin")
+    transactions = relationship("Transaction", back_populates="user")
+    sessions = relationship("Session", back_populates="user")
+    alerts = relationship("Alert", back_populates="user")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -99,7 +99,7 @@ class Transaction(Base):
 
     user = relationship("User", back_populates="transactions")
     prediction = relationship("Prediction", back_populates="transaction", uselist=False, cascade="all, delete-orphan")
-    alerts = relationship("Alert", back_populates="transaction", lazy="selectin")
+    alerts = relationship("Alert", back_populates="transaction")
 
 
 # ═══════════════════════════════════════════════════════════════════

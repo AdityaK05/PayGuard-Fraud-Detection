@@ -51,46 +51,18 @@ class FraudPredictor:
         
         return cls(preprocessor, feature_engineer, iso_model, xgb_model, feature_columns)
 
-    def predict(self, transaction: dict, history: Optional[list[dict]] = None) -> PredictionResult:
+    def _compute_result(
+        self,
+        transaction: dict,
+        anomaly_score: float,
+        is_anomaly: bool,
+        fraud_probability: float,
+        confidence: float,
+        cat_ratio: float,
+        is_late: int,
+    ) -> PredictionResult:
         tx_id = transaction.get("transaction_id", "UNKNOWN")
-        
-        df_current = pd.DataFrame([transaction])
-        
-        if history and len(history) > 0:
-            df_hist = pd.DataFrame(history)
-            df_raw = pd.concat([df_hist, df_current], ignore_index=True)
-        else:
-            df_raw = df_current
-            
-        df_processed_all = self.preprocessor.transform(df_raw)
-        df_features_all = self.feature_engineer.transform(df_processed_all, raw_df=df_raw)
-        
-        df_features = df_features_all.iloc[[-1]].copy()
-        
-        for col in ["is_fraud", "transaction_id", "user_id", "upi_id", "timestamp", "ip_address", "merchant_id"]:
-            if col in df_features.columns:
-                df_features = df_features.drop(columns=[col])
-                
-        feature_cols_no_anomaly = [c for c in self.feature_columns if c != "anomaly_score"]
-        X = df_features.copy()
-        for col in feature_cols_no_anomaly:
-            if col not in X.columns:
-                X[col] = 0
-        X = X[feature_cols_no_anomaly]
-        
-        anomaly_score = float(self.iso_model.decision_function(X)[0])
-        is_anomaly = self.iso_model.predict(X)[0] == -1
-        
-        X_enriched = X.copy()
-        X_enriched["anomaly_score"] = anomaly_score
-        for col in self.feature_columns:
-            if col not in X_enriched.columns:
-                X_enriched[col] = 0
-        X_enriched = X_enriched[self.feature_columns]
-        
-        fraud_probability = float(self.xgb_model.predict_proba(X_enriched)[0, 1])
-        confidence = float(max(self.xgb_model.predict_proba(X_enriched)[0]))
-        
+
         # Multi-factor calibrated continuous risk score (0 - 100)
         # 1. Base probability mapping
         if fraud_probability < 0.20:
@@ -113,17 +85,20 @@ class FraudPredictor:
         # 3. Transaction magnitude & category ratio nuance
         amt = float(transaction.get("amount", 500) or 500)
         amt_factor = min(6.0, max(0.0, (math.log10(max(10.0, amt)) - 1.5) * 2.0))
-
-        cat_ratio = float(df_features_all["amount_vs_category_avg"].iloc[-1]) if "amount_vs_category_avg" in df_features_all.columns else 1.0
         cat_factor = min(5.0, max(0.0, (cat_ratio - 1.0) * 1.5))
 
         # 4. Temporal factor (late night 23:00 - 04:00)
-        is_late = int(df_features_all["is_late_night"].iloc[-1]) if "is_late_night" in df_features_all.columns else 0
         hour_factor = 4.0 if is_late else 0.0
 
         # 5. Geolocation / untrusted IP factor
         city_str = str(transaction.get("location_city", "")).lower()
-        is_foreign = ("dubai" in city_str or "foreign" in city_str or "unknown" in city_str or "russia" in city_str or "moscow" in city_str)
+        is_foreign = (
+            "dubai" in city_str
+            or "foreign" in city_str
+            or "unknown" in city_str
+            or "russia" in city_str
+            or "moscow" in city_str
+        )
         geo_factor = 6.0 if is_foreign else 0.0
 
         # Combined composite risk
@@ -152,9 +127,86 @@ class FraudPredictor:
         else:
             risk_level = "safe"
             prediction = "approved"
-        
+
         return PredictionResult(
-            transaction_id=tx_id, anomaly_score=anomaly_score, is_anomaly=is_anomaly,
-            fraud_probability=fraud_probability, risk_score=risk_score, risk_level=risk_level,
-            prediction=prediction, confidence=confidence, model_version=self.model_version
+            transaction_id=tx_id,
+            anomaly_score=float(anomaly_score),
+            is_anomaly=bool(is_anomaly),
+            fraud_probability=float(fraud_probability),
+            risk_score=risk_score,
+            risk_level=risk_level,
+            prediction=prediction,
+            confidence=float(confidence),
+            model_version=self.model_version,
         )
+
+    def predict_batch(
+        self,
+        transactions: list[dict],
+        history: Optional[list[dict]] = None,
+    ) -> list[PredictionResult]:
+        if not transactions:
+            return []
+
+        df_current = pd.DataFrame(transactions)
+        hist_len = len(history) if history else 0
+
+        if hist_len > 0:
+            df_hist = pd.DataFrame(history)
+            df_raw = pd.concat([df_hist, df_current], ignore_index=True)
+        else:
+            df_raw = df_current
+
+        df_processed_all = self.preprocessor.transform(df_raw)
+        df_features_all = self.feature_engineer.transform(df_processed_all, raw_df=df_raw)
+
+        df_slice = df_features_all.iloc[hist_len:]
+        df_features = df_slice.copy()
+
+        drop_cols = [
+            c for c in ["is_fraud", "transaction_id", "user_id", "upi_id", "timestamp", "ip_address", "merchant_id"]
+            if c in df_features.columns
+        ]
+        if drop_cols:
+            df_features = df_features.drop(columns=drop_cols)
+
+        feature_cols_no_anomaly = [c for c in self.feature_columns if c != "anomaly_score"]
+        X = df_features.reindex(columns=feature_cols_no_anomaly, fill_value=0)
+
+        anomaly_scores = self.iso_model.decision_function(X)
+        is_anomalies = self.iso_model.predict(X) == -1
+
+        X_enriched = X.copy()
+        X_enriched["anomaly_score"] = anomaly_scores
+        X_enriched = X_enriched.reindex(columns=self.feature_columns, fill_value=0)
+
+        probas = self.xgb_model.predict_proba(X_enriched)
+
+        if "amount_vs_category_avg" in df_slice.columns:
+            cat_ratios = df_slice["amount_vs_category_avg"].to_numpy()
+        else:
+            cat_ratios = [1.0] * len(transactions)
+
+        if "is_late_night" in df_slice.columns:
+            is_lates = df_slice["is_late_night"].to_numpy()
+        else:
+            is_lates = [0] * len(transactions)
+
+        results: list[PredictionResult] = []
+        for i, tx in enumerate(transactions):
+            prob_row = probas[i]
+            results.append(
+                self._compute_result(
+                    transaction=tx,
+                    anomaly_score=float(anomaly_scores[i]),
+                    is_anomaly=bool(is_anomalies[i]),
+                    fraud_probability=float(prob_row[1]),
+                    confidence=float(max(prob_row)),
+                    cat_ratio=float(cat_ratios[i]),
+                    is_late=int(is_lates[i]),
+                )
+            )
+        return results
+
+    def predict(self, transaction: dict, history: Optional[list[dict]] = None) -> PredictionResult:
+        return self.predict_batch([transaction], history=history)[0]

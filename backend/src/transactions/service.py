@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -498,44 +498,200 @@ class TransactionService:
             for tx in history_txs
         ]
 
-        results = []
+        now = datetime.now(timezone.utc)
+        now_naive = now.replace(tzinfo=None)
+        predictor = self._get_predictor()
+
+        # Prepare transaction rows and normalized ML payloads
+        tx_ids: list[str] = []
+        tx_rows: list[dict[str, Any]] = []
+        tx_payloads: list[dict[str, Any]] = []
+
+        for data in transactions:
+            tx_id = f"TXN{uuid.uuid4().hex[:8].upper()}"
+            tx_ids.append(tx_id)
+
+            tx_rows.append({
+                "user_id": user.id,
+                "transaction_id": tx_id,
+                "payment_type": data["payment_type"],
+                "amount": data["amount"],
+                "merchant_category": data["merchant_category"],
+                "merchant_id": data["merchant_id"],
+                "location_city": data["location_city"],
+                "location_lat": data["location_lat"],
+                "location_lng": data["location_lng"],
+                "device_type": data["device_type"],
+                "ip_address": data["ip_address"],
+                "os_type": data["os_type"],
+                "bank_name": data["bank_name"],
+                "status": "pending",
+            })
+
+            payload: dict[str, Any] = {
+                "transaction_id": tx_id,
+                "timestamp": data.get("timestamp") or now.isoformat(),
+            }
+            for k, v in data.items():
+                if isinstance(v, str) and k != "timestamp":
+                    payload[k] = v.lower()
+                else:
+                    payload[k] = v
+            tx_payloads.append(payload)
+
+        # Run vectorized batch ML inference ONCE for the whole batch
+        if predictor is not None:
+            pred_results = predictor.predict_batch(tx_payloads, history=history_data)
+        else:
+            import random
+            class _Result:
+                pass
+            pred_results = []
+            for tx_id in tx_ids:
+                r = _Result()
+                r.transaction_id = tx_id
+                r.anomaly_score = round(random.uniform(-0.5, 0.5), 4)
+                r.is_anomaly = random.random() < 0.1
+                r.fraud_probability = round(random.uniform(0, 0.3), 4)
+                r.risk_score = random.randint(5, 35)
+                r.risk_level = "safe"
+                r.prediction = "approved"
+                r.confidence = round(random.uniform(0.7, 0.99), 4)
+                r.model_version = "demo"
+                pred_results.append(r)
+
+        # Set final statuses before inserting to avoid extra UPDATE round-trips
+        for tx_row, pred_res in zip(tx_rows, pred_results):
+            tx_row["status"] = pred_res.prediction
+
+        # Single multi-row bulk INSERT for transactions (works fast on Postgres & SQLite)
+        tx_res = await self.db.execute(
+            insert(Transaction)
+            .values(tx_rows)
+            .returning(Transaction.id, Transaction.transaction_id)
+        )
+        tx_id_map: dict[str, int] = {row[1]: row[0] for row in tx_res.all()}
+
+        # Single multi-row bulk INSERT for predictions
+        pred_rows: list[dict[str, Any]] = []
+        for tx_id, pred_res in zip(tx_ids, pred_results):
+            pred_rows.append({
+                "transaction_id": tx_id_map[tx_id],
+                "anomaly_score": float(pred_res.anomaly_score),
+                "is_anomaly": bool(pred_res.is_anomaly),
+                "fraud_probability": float(pred_res.fraud_probability),
+                "risk_score": int(pred_res.risk_score),
+                "risk_level": pred_res.risk_level,
+                "prediction": pred_res.prediction,
+                "confidence": float(pred_res.confidence),
+                "model_version": pred_res.model_version,
+                "shap_explanation": None,
+                "created_at": now_naive,
+            })
+
+        pred_res_db = await self.db.execute(
+            insert(Prediction)
+            .values(pred_rows)
+            .returning(Prediction.id, Prediction.transaction_id)
+        )
+        pred_id_map: dict[int, int] = {row[1]: row[0] for row in pred_res_db.all()}
+
+        # Build bulk risk scores, alerts, logs, and response payloads
+        risk_rows: list[dict[str, Any]] = []
+        alert_rows: list[dict[str, Any]] = []
+        log_rows: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
         total_approved = 0
         total_blocked = 0
         total_flagged = 0
-        risk_scores = []
+        risk_scores: list[int] = []
 
-        for idx, tx_data in enumerate(transactions):
-            try:
-                # Fast batch inference: skip heavy per-row SHAP during bulk statement scanning
-                result = await self.create_and_predict(
-                    user=user,
-                    data=tx_data,
-                    commit=False,
-                    history_data=history_data,
-                    compute_shap=False,
-                )
-                results.append(result)
+        for data, tx_id, pred_res in zip(transactions, tx_ids, pred_results):
+            tx_db_id = tx_id_map[tx_id]
+            pred_db_id = pred_id_map[tx_db_id]
+            score_int = int(pred_res.risk_score)
 
-                if result["prediction"] == "approved":
-                    total_approved += 1
-                elif result["prediction"] == "blocked":
-                    total_blocked += 1
+            risk_rows.append({
+                "prediction_id": pred_db_id,
+                "score": score_int,
+                "risk_level": pred_res.risk_level,
+                "threshold_applied": settings.FRAUD_BLOCK_THRESHOLD,
+                "created_at": now_naive,
+            })
 
-                if result["risk_level"] == "medium":
-                    total_flagged += 1
+            if pred_res.risk_level == "fraud":
+                alert_rows.append({
+                    "user_id": user.id,
+                    "transaction_id": tx_db_id,
+                    "alert_type": "fraud_detected",
+                    "message": (
+                        f"🚨 High-risk transaction detected! "
+                        f"Amount: ₹{data['amount']:,.2f} | "
+                        f"Risk Score: {score_int}/100 | "
+                        f"Status: BLOCKED"
+                    ),
+                    "is_read": False,
+                    "created_at": now_naive,
+                })
+            elif pred_res.risk_level == "medium":
+                alert_rows.append({
+                    "user_id": user.id,
+                    "transaction_id": tx_db_id,
+                    "alert_type": "suspicious",
+                    "message": (
+                        f"⚠️ Suspicious transaction flagged. "
+                        f"Amount: ₹{data['amount']:,.2f} | "
+                        f"Risk Score: {score_int}/100"
+                    ),
+                    "is_read": False,
+                    "created_at": now_naive,
+                })
 
-                risk_scores.append(result["risk_score"])
-            except Exception as e:
-                # If a single row fails, record it as an error but continue
-                print(f"  ⚠ Batch row failed: {e}")
-                continue
+            log_rows.append({
+                "action": "prediction",
+                "user_id": user.id,
+                "details": json.dumps({
+                    "transaction_id": tx_id,
+                    "risk_score": score_int,
+                    "prediction": pred_res.prediction,
+                }),
+                "timestamp": now_naive,
+            })
 
-        # Single atomic commit for all batch transactions and predictions
+            if pred_res.prediction == "approved":
+                total_approved += 1
+            elif pred_res.prediction == "blocked":
+                total_blocked += 1
+
+            if pred_res.risk_level == "medium":
+                total_flagged += 1
+
+            risk_scores.append(score_int)
+
+            results.append({
+                "transaction_id": tx_id,
+                "anomaly_score": float(pred_res.anomaly_score),
+                "is_anomaly": bool(pred_res.is_anomaly),
+                "fraud_probability": float(pred_res.fraud_probability),
+                "risk_score": score_int,
+                "risk_level": pred_res.risk_level,
+                "prediction": pred_res.prediction,
+                "confidence": float(pred_res.confidence),
+                "model_version": pred_res.model_version,
+                "shap_explanation": None,
+                "timestamp": now,
+            })
+
         try:
+            await self.db.execute(insert(RiskScore).values(risk_rows))
+            if alert_rows:
+                await self.db.execute(insert(Alert).values(alert_rows))
+            await self.db.execute(insert(Log).values(log_rows))
             await self.db.commit()
         except Exception as e:
             print(f"  ⚠ Batch DB commit failed: {e}")
             await self.db.rollback()
+            raise
 
         total = len(results)
         avg_risk = sum(risk_scores) / max(len(risk_scores), 1)

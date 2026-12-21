@@ -35,24 +35,43 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 )
 
-// ── Response Interceptor: Handle 401 ─────────────────────────
+// ── Response Interceptor: Handle 401 with single-flight refresh ─
+let refreshPromise: Promise<string> | null = null
+
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
+    const isRefreshRequest = originalRequest?.url?.includes("/auth/refresh")
 
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    if (
+      error.response?.status === 401 &&
+      originalRequest &&
+      !originalRequest._retry &&
+      !isRefreshRequest
+    ) {
       originalRequest._retry = true
 
       const refreshToken = localStorage.getItem("payguard_refresh_token")
       if (refreshToken) {
         try {
-          const { data } = await axios.post(`${API_BASE_URL}/auth/refresh`, {
-            refresh_token: refreshToken,
-          })
-          localStorage.setItem("payguard_access_token", data.access_token)
-          localStorage.setItem("payguard_refresh_token", data.refresh_token)
-          originalRequest.headers.Authorization = `Bearer ${data.access_token}`
+          if (!refreshPromise) {
+            refreshPromise = axios
+              .post(`${API_BASE_URL}/auth/refresh`, {
+                refresh_token: refreshToken,
+              })
+              .then(({ data }) => {
+                localStorage.setItem("payguard_access_token", data.access_token)
+                localStorage.setItem("payguard_refresh_token", data.refresh_token)
+                return data.access_token as string
+              })
+              .finally(() => {
+                refreshPromise = null
+              })
+          }
+
+          const newAccessToken = await refreshPromise
+          originalRequest.headers.Authorization = `Bearer ${newAccessToken}`
           return api(originalRequest)
         } catch (refreshError) {
           localStorage.removeItem("payguard_access_token")
