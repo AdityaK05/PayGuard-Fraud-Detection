@@ -1,0 +1,30 @@
+{
+  "model_version": "3.0.0",
+  "iso_features": [
+    "log_amount",
+    "amount_vs_category_avg",
+    "log_amount_vs_cat",
+    "hour_sin",
+    "hour_cos",
+    "is_late_night",
+    "is_unusual_hour_for_category",
+    "is_risky_merchant",
+    "location_lat",
+    "location_lng",
+    "is_new_ip",
+    "is_new_device",
+    "is_new_merchant",
+    "is_new_category"
+  ],
+  "iso_p01": -0.06827389367157013,
+  "iso_p50": 0.10186210908109106,
+  "iso_p95": 0.1639968805263712,
+  "platt_a": 1.3412927651132518,
+  "platt_b": -0.3253621656255306,
+  "scale_pos_weight": 4.3142398733532,
+  "decision_threshold": 0.37,
+  "risk_alpha": 0.4,
+  "risk_beta": 1.25,
+  "risk_gamma": 1.05,
+  "risk_delta": -0.35
+}

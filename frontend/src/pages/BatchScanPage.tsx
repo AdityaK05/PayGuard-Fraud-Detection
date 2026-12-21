@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, Fragment } from "react"
+import { useState, useCallback, useRef, Fragment, type KeyboardEvent } from "react"
 import {
   Upload,
   FileText,
@@ -9,10 +9,13 @@ import {
   Sliders,
   Sparkles,
   FileSpreadsheet,
+  RefreshCw,
 } from "lucide-react"
 import { GlassCard } from "@/components/ui/GlassCard"
 import { RiskBadge } from "@/components/ui/RiskBadge"
-import api from "@/lib/api"
+import { ShapBreakdown } from "@/components/ui/ShapBreakdown"
+import api, { extractApiError } from "@/lib/api"
+import { getRiskColorClass, getRiskLevelLabel } from "@/lib/utils"
 
 interface ParsedTransaction {
   payment_type: string
@@ -38,7 +41,8 @@ interface PredictionResult {
   confidence: number
   is_anomaly: boolean
   anomaly_score: number
-  shap_explanation?: Record<string, number>
+  shap_explanation?: unknown
+  shap_summary?: string | null
   timestamp: string
 }
 
@@ -52,6 +56,30 @@ interface BatchSummary {
   fraud_rate: number
 }
 
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024 // 10 MB
+const MAX_PDF_PAGES = 50
+const MAX_BATCH_ROWS = 500
+
+const CATEGORY_OPTIONS = [
+  { value: "food_delivery", label: "Food Delivery" },
+  { value: "grocery", label: "Grocery & Supermarkets" },
+  { value: "fashion", label: "Fashion & Apparel" },
+  { value: "electronics", label: "Electronics" },
+  { value: "utilities", label: "Utilities & Bills" },
+  { value: "travel", label: "Travel & Aviation" },
+  { value: "fuel", label: "Fuel & Transport" },
+  { value: "healthcare", label: "Healthcare & Pharmacy" },
+  { value: "entertainment", label: "Entertainment & Media" },
+  { value: "education", label: "Education" },
+  { value: "jewellery", label: "Jewellery & Luxury" },
+  { value: "real_estate", label: "Real Estate" },
+  { value: "insurance", label: "Insurance" },
+  { value: "gaming", label: "Gaming" },
+  { value: "charity", label: "Charity & Donations" },
+  { value: "crypto", label: "Crypto & Digital Assets" },
+  { value: "betting", label: "Betting & Wagering" },
+] as const
+
 const DEFAULT_VALUES = {
   payment_type: "p2m",
   location_lat: 19.076,
@@ -61,7 +89,7 @@ const DEFAULT_VALUES = {
   os_type: "android_14",
   bank_name: "HDFC",
   merchant_id: "MERCH_DEMO_01",
-  merchant_category: "food",
+  merchant_category: "food_delivery",
   location_city: "Mumbai",
 }
 
@@ -71,7 +99,7 @@ const PRESET_DEMOS = [
     desc: "₹450 food delivery in Mumbai at 7:30 PM from regular phone",
     data: {
       amount: 450,
-      merchant_category: "food",
+      merchant_category: "food_delivery",
       merchant_id: "SWIGGY_BLR_09",
       payment_type: "p2m",
       location_city: "Mumbai",
@@ -104,10 +132,10 @@ const PRESET_DEMOS = [
   },
   {
     name: "Mid-Value P2P Transfer",
-    desc: "₹14,500 peer-to-peer transfer during afternoon",
+    desc: "₹14,500 peer-to-peer utility settlement during afternoon",
     data: {
       amount: 14500,
-      merchant_category: "general",
+      merchant_category: "utilities",
       merchant_id: "UPI_FRIEND_TRANSFER",
       payment_type: "p2p",
       location_city: "Bangalore",
@@ -122,13 +150,266 @@ const PRESET_DEMOS = [
   },
 ]
 
+const MONTH_MAP: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+}
+
+function inferCategory(desc: string): string {
+  const lower = desc.toLowerCase()
+  if (/bet|casino|dream11|rummy|wager|poker|fantasy/.test(lower)) return "betting"
+  if (/crypto|digital asset|bitcoin|ethereum|web3|binance|wazirx|coindcx/.test(lower)) return "crypto"
+  if (/jewel|gold|tanishq|caratlane|geneva|luxury watch/.test(lower)) return "jewellery"
+  if (/real estate|brokerage|rent|housing|property|nobroker/.test(lower)) return "real_estate"
+  if (/insurance|lic|policy|premium|acko|digit/.test(lower)) return "insurance"
+  if (/charity|donation|ngo|ketto|milaap|relief/.test(lower)) return "charity"
+  if (/steam|playstation|xbox|valorant|gaming|pubg|bgmi/.test(lower)) return "gaming"
+  if (/school|college|tuition|course|udemy|coursera|education|byju|fees/.test(lower)) return "education"
+  if (/swiggy(?!.*instamart)|zomato|food|restaurant|cafe|dining|domino|mcdonald/.test(lower)) return "food_delivery"
+  if (/dmart|bigbasket|instamart|zepto|blinkit|reliance fresh|reliance smart|more supermarket|grocery|freshtohome|stores/.test(lower)) return "grocery"
+  if (/electric|bescom|airtel|jio|bsnl|broadband|fiber|recharge|postpaid|bill|tax|bbmp|gas|water/.test(lower)) return "utilities"
+  if (/fuel|petrol|diesel|indian oil|shell|hpcl|bpcl|fastag/.test(lower)) return "fuel"
+  if (/uber|ola|rapido|metro|bmrcl|flight|travel|irctc|indigo|makemytrip|air/.test(lower)) return "travel"
+  if (/apollo|pharmacy|hospital|medical|health|clinic|1mg|pharmeasy/.test(lower)) return "healthcare"
+  if (/myntra|ajio|zara|fashion|apparel|clothing|nykaa/.test(lower)) return "fashion"
+  if (/netflix|bookmyshow|google play|cult\.fit|entertainment|spotify|prime|hotstar/.test(lower)) return "entertainment"
+  if (/amazon|flipkart|croma|ikea|decathlon|urban company|shopping|wire|international|apple/.test(lower)) return "electronics"
+  return "electronics"
+}
+
+/** Parse numeric money strings like "₹1,250.00", "-450.50", "(1,200.00)" safely */
+function parseMoneyValue(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const isParenNegative = /^\(.*\)$/.test(trimmed)
+  const cleaned = trimmed.replace(/[^0-9.-]+/g, "")
+  if (!cleaned || cleaned === "-" || cleaned === ".") return null
+  const parsed = parseFloat(cleaned)
+  if (!Number.isFinite(parsed)) return null
+  return isParenNegative ? -Math.abs(parsed) : parsed
+}
+
+/** Parse date/datetime strings including DD/MM/YYYY, DD-Oct-YYYY, and YYYY-MM-DD */
+function parseStatementDate(raw: string): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+
+  const dtMatch = trimmed.match(
+    /\b(\d{1,2})[-/]([A-Za-z]{3}|\d{1,2})[-/](\d{4})(?:\s+(\d{1,2}):(\d{2}))?\b/
+  )
+  if (dtMatch) {
+    const day = parseInt(dtMatch[1], 10)
+    const monToken = dtMatch[2].toLowerCase()
+    const month = monToken in MONTH_MAP ? MONTH_MAP[monToken] : parseInt(monToken, 10) - 1
+    const year = parseInt(dtMatch[3], 10)
+    const hour = dtMatch[4] ? parseInt(dtMatch[4], 10) : 12
+    const minute = dtMatch[5] ? parseInt(dtMatch[5], 10) : 0
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31 && year >= 1990 && year <= 2100) {
+      const d = new Date(Date.UTC(year, month, day, hour, minute, 0))
+      if (!isNaN(d.getTime())) return d.toISOString()
+    }
+  }
+
+  const isoDateMatch = trimmed.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s](\d{1,2}):(\d{2}))?\b/)
+  if (isoDateMatch) {
+    const year = parseInt(isoDateMatch[1], 10)
+    const month = parseInt(isoDateMatch[2], 10) - 1
+    const day = parseInt(isoDateMatch[3], 10)
+    const hour = isoDateMatch[4] ? parseInt(isoDateMatch[4], 10) : 12
+    const minute = isoDateMatch[5] ? parseInt(isoDateMatch[5], 10) : 0
+    const d = new Date(Date.UTC(year, month, day, hour, minute, 0))
+    if (!isNaN(d.getTime())) return d.toISOString()
+  }
+
+  const fallback = new Date(trimmed)
+  if (!isNaN(fallback.getTime())) return fallback.toISOString()
+  return null
+}
+
+/** RFC-4180 compliant CSV tokenizer supporting quoted fields, commas, and escaped quotes */
+function tokenizeCSV(content: string): string[][] {
+  const rows: string[][] = []
+  let currentRow: string[] = []
+  let currentField = ""
+  let inQuotes = false
+
+  // Strip UTF-8 BOM if present
+  const text = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    const next = text[i + 1]
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        currentField += '"'
+        i++
+      } else if (ch === '"') {
+        inQuotes = false
+      } else {
+        currentField += ch
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inQuotes = true
+    } else if (ch === ",") {
+      currentRow.push(currentField.trim())
+      currentField = ""
+    } else if (ch === "\r" && next === "\n") {
+      currentRow.push(currentField.trim())
+      if (currentRow.some((cell) => cell.length > 0)) rows.push(currentRow)
+      currentRow = []
+      currentField = ""
+      i++
+    } else if (ch === "\n" || ch === "\r") {
+      currentRow.push(currentField.trim())
+      if (currentRow.some((cell) => cell.length > 0)) rows.push(currentRow)
+      currentRow = []
+      currentField = ""
+    } else {
+      currentField += ch
+    }
+  }
+
+  currentRow.push(currentField.trim())
+  if (currentRow.some((cell) => cell.length > 0)) rows.push(currentRow)
+
+  return rows
+}
+
+function getHeaderValue(row: Record<string, string>, aliases: string[]): string {
+  for (const key of aliases) {
+    if (key in row && row[key]) return row[key]
+  }
+  return ""
+}
+
+function isChunkLoadError(err: unknown): boolean {
+  const message =
+    err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "")
+  const name = err instanceof Error ? err.name : ""
+  return (
+    name === "ChunkLoadError" ||
+    /failed to fetch dynamically imported module|importing a module script failed|chunkloaderror|loading chunk/i.test(
+      message
+    )
+  )
+}
+
+function parseCSVContent(content: string): ParsedTransaction[] {
+  const table = tokenizeCSV(content)
+  if (table.length < 2) return []
+
+  const headers = table[0].map((h) => h.trim().toLowerCase().replace(/\s+/g, " "))
+  const transactions: ParsedTransaction[] = []
+
+  const AMOUNT_ALIASES = ["amount", "txn_amount", "txn amount", "transaction_amount", "transaction amount", "amt"]
+  const DEBIT_ALIASES = ["withdrawal", "withdrawal amt", "withdrawal amt.", "withdrawal amount", "debit", "debit amount", "debit amt", "dr"]
+  const CREDIT_ALIASES = ["deposit", "deposit amt", "deposit amt.", "deposit amount", "credit", "credit amount", "credit amt", "cr"]
+  const DESC_ALIASES = ["narration", "description", "particulars", "remarks", "merchant", "merchant_id", "payee"]
+  const DATE_ALIASES = ["timestamp", "date", "txn_date", "txn date", "transaction date", "value date", "posting date"]
+  const MODE_ALIASES = ["payment_type", "type", "mode", "channel", "method"]
+  const CAT_ALIASES = ["merchant_category", "category", "cat"]
+
+  for (let i = 1; i < table.length; i++) {
+    const values = table[i]
+    if (values.length < 2) continue
+
+    const row: Record<string, string> = {}
+    headers.forEach((h, idx) => {
+      row[h] = values[idx] || ""
+    })
+
+    const rawAmount = getHeaderValue(row, AMOUNT_ALIASES)
+    const rawDebit = getHeaderValue(row, DEBIT_ALIASES)
+    const rawCredit = getHeaderValue(row, CREDIT_ALIASES)
+
+    let amount: number | null = null
+    if (rawAmount) {
+      const parsed = parseMoneyValue(rawAmount)
+      if (parsed !== null && parsed !== 0) {
+        amount = Math.abs(parsed)
+      }
+    } else {
+      const debitVal = rawDebit ? parseMoneyValue(rawDebit) : null
+      const creditVal = rawCredit ? parseMoneyValue(rawCredit) : null
+      if (debitVal !== null && debitVal !== 0) {
+        amount = Math.abs(debitVal)
+      } else if (creditVal !== null && creditVal !== 0) {
+        amount = Math.abs(creditVal)
+      }
+    }
+
+    if (amount === null || !Number.isFinite(amount) || amount <= 0 || amount > 10000000) {
+      continue
+    }
+
+    const description = getHeaderValue(row, DESC_ALIASES)
+    const explicitCat = getHeaderValue(row, CAT_ALIASES).toLowerCase()
+    const merchantCategory = explicitCat || (description ? inferCategory(description) : DEFAULT_VALUES.merchant_category)
+    const merchantId =
+      row["merchant_id"] ||
+      description
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 24) ||
+      DEFAULT_VALUES.merchant_id
+
+    const rawMode = getHeaderValue(row, MODE_ALIASES).toLowerCase()
+    const paymentType =
+      rawMode === "upi" || rawMode === "qr"
+        ? "p2m"
+        : rawMode === "imps" || rawMode === "neft" || rawMode === "rtgs" || rawMode === "wire"
+        ? "p2p"
+        : rawMode || DEFAULT_VALUES.payment_type
+
+    const rawDate = getHeaderValue(row, DATE_ALIASES)
+    const timestamp = parseStatementDate(rawDate) || new Date().toISOString()
+
+    const lat = parseFloat(row["location_lat"] || row["lat"] || "")
+    const lng = parseFloat(row["location_lng"] || row["lng"] || "")
+
+    transactions.push({
+      payment_type: paymentType,
+      amount,
+      merchant_category: merchantCategory,
+      merchant_id: merchantId,
+      location_city: row["location_city"] || row["city"] || DEFAULT_VALUES.location_city,
+      location_lat: Number.isFinite(lat) ? lat : DEFAULT_VALUES.location_lat,
+      location_lng: Number.isFinite(lng) ? lng : DEFAULT_VALUES.location_lng,
+      device_type: row["device_type"] || row["device"] || DEFAULT_VALUES.device_type,
+      ip_address: row["ip_address"] || row["ip"] || DEFAULT_VALUES.ip_address,
+      os_type: row["os_type"] || row["os"] || DEFAULT_VALUES.os_type,
+      bank_name: row["bank_name"] || row["bank"] || DEFAULT_VALUES.bank_name,
+      timestamp,
+    })
+  }
+  return transactions
+}
+
+const PDF_SKIP_RE =
+  /transaction history|statement period|account number|merchant \/ description|opening balance|closing balance|total debits|total credits|available balance|credit limit|\bb\/f\b|\bc\/f\b|mock \/ synthetic/i
+
 export default function BatchScanPage() {
   const [activeTab, setActiveTab] = useState<"simulator" | "batch">("simulator")
 
   // Simulator State
   const [simForm, setSimForm] = useState<ParsedTransaction>({
     amount: 850,
-    merchant_category: "food",
+    merchant_category: "food_delivery",
     merchant_id: "ZOMATO_MUMBAI",
     payment_type: "p2m",
     location_city: "Mumbai",
@@ -140,9 +421,10 @@ export default function BatchScanPage() {
     bank_name: "HDFC",
     timestamp: new Date().toISOString(),
   })
-  const [simResult, setSimResult] = useState<any | null>(null)
+  const [simResult, setSimResult] = useState<PredictionResult | null>(null)
   const [simLoading, setSimLoading] = useState(false)
   const [simError, setSimError] = useState("")
+  const simReqIdRef = useRef(0)
 
   // Batch Scanner State
   const [parsedData, setParsedData] = useState<ParsedTransaction[]>([])
@@ -151,76 +433,56 @@ export default function BatchScanPage() {
   const [batchLoading, setBatchLoading] = useState(false)
   const [parsing, setParsing] = useState(false)
   const [error, setError] = useState("")
+  const [chunkStale, setChunkStale] = useState(false)
   const [fileName, setFileName] = useState("")
-  const [expandedRow, setExpandedRow] = useState<number | null>(null)
+  const [expandedRow, setExpandedRow] = useState<string | null>(null)
   const [dragActive, setDragActive] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  // ── Simulator Run ───────────────────────────────────────────
-  const runSimulator = async (formData = simForm) => {
+  // ── Simulator Run (with validation + stale-response guard) ──
+  const runSimulator = async (overrideData?: ParsedTransaction) => {
+    const isPreset = overrideData !== undefined
+    const payload: ParsedTransaction = isPreset
+      ? { ...overrideData }
+      : { ...simForm, timestamp: new Date().toISOString() }
+
+    if (!Number.isFinite(payload.amount) || payload.amount <= 0) {
+      setSimError("Please enter a valid transaction amount greater than ₹0.")
+      return
+    }
+
+    const reqId = ++simReqIdRef.current
     setSimLoading(true)
     setSimError("")
     try {
-      const { data } = await api.post("/predict", formData)
+      const { data } = await api.post<PredictionResult>("/predict", payload)
+      if (reqId !== simReqIdRef.current) return
       setSimResult(data)
     } catch (err: any) {
-      setSimError(err.response?.data?.detail || "Simulation failed. Please verify API connection.")
+      if (reqId !== simReqIdRef.current) return
+      setSimError(extractApiError(err, "Simulation failed. Please verify API connection."))
     } finally {
-      setSimLoading(false)
+      if (reqId === simReqIdRef.current) {
+        setSimLoading(false)
+      }
     }
-  }
-
-  // ── CSV Parsing ─────────────────────────────────────────────
-  function parseCSVContent(content: string): ParsedTransaction[] {
-    const lines = content.trim().split(/\r?\n/)
-    if (lines.length < 2) return []
-
-    const headers = lines[0].split(",").map((h) => h.trim().toLowerCase().replace(/["'\r]/g, ""))
-    const transactions: ParsedTransaction[] = []
-
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim()
-      if (!line) continue
-      const values = line.split(",").map((v) => v.trim().replace(/["'\r]/g, ""))
-      if (values.length < 2) continue
-
-      const row: Record<string, string> = {}
-      headers.forEach((h, idx) => {
-        row[h] = values[idx] || ""
-      })
-
-      // Clean currency symbols (₹, $, €), commas, and whitespace
-      const rawAmt = row["amount"] || row["txn_amount"] || row["transaction_amount"] || row["amt"] || "0"
-      const cleanAmt = rawAmt.replace(/[^0-9.-]+/g, "")
-      const amount = parseFloat(cleanAmt)
-      if (isNaN(amount) || amount <= 0) continue
-
-      const lat = parseFloat(row["location_lat"] || row["lat"] || "")
-      const lng = parseFloat(row["location_lng"] || row["lng"] || "")
-
-      transactions.push({
-        payment_type: row["payment_type"] || row["type"] || DEFAULT_VALUES.payment_type,
-        amount,
-        merchant_category: row["merchant_category"] || row["category"] || DEFAULT_VALUES.merchant_category,
-        merchant_id: row["merchant_id"] || row["merchant"] || DEFAULT_VALUES.merchant_id,
-        location_city: row["location_city"] || row["city"] || DEFAULT_VALUES.location_city,
-        location_lat: isNaN(lat) ? DEFAULT_VALUES.location_lat : lat,
-        location_lng: isNaN(lng) ? DEFAULT_VALUES.location_lng : lng,
-        device_type: row["device_type"] || row["device"] || DEFAULT_VALUES.device_type,
-        ip_address: row["ip_address"] || row["ip"] || DEFAULT_VALUES.ip_address,
-        os_type: row["os_type"] || row["os"] || DEFAULT_VALUES.os_type,
-        bank_name: row["bank_name"] || row["bank"] || DEFAULT_VALUES.bank_name,
-        timestamp: row["timestamp"] || new Date().toISOString(),
-      })
-    }
-    return transactions
   }
 
   // ── File Handlers ───────────────────────────────────────────
   const handleFile = useCallback(async (file: File) => {
     setError("")
+    setChunkStale(false)
     setResults([])
     setSummary(null)
+    setExpandedRow(null)
+
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setError(
+        `File exceeds the 10 MB limit (${(file.size / (1024 * 1024)).toFixed(1)} MB). Please upload a smaller statement.`
+      )
+      return
+    }
+
     setParsing(true)
     setFileName(file.name)
 
@@ -246,10 +508,18 @@ export default function BatchScanPage() {
         } catch {
           // Fallback if URL resolution fails
         }
+
         const arrayBuffer = await file.arrayBuffer()
         const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise
 
-        // Reconstruct visual rows using Y coordinates so keywords & numbers stay isolated per transaction
+        if (pdf.numPages > MAX_PDF_PAGES) {
+          setError(
+            `PDF has ${pdf.numPages} pages, which exceeds the ${MAX_PDF_PAGES}-page limit. Please export a shorter date range.`
+          )
+          setParsing(false)
+          return
+        }
+
         const visualRows: string[] = []
         for (let i = 1; i <= pdf.numPages; i++) {
           const page = await pdf.getPage(i)
@@ -275,91 +545,67 @@ export default function BatchScanPage() {
           }
         }
 
-        const monthMap: Record<string, number> = {
-          jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
-          jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
-        }
-
-        const inferCategory = (desc: string): string => {
-          if (/crypto|digital asset|bitcoin|ethereum|web3/.test(desc)) return "crypto"
-          if (/jewel|gold|geneva|luxury watch/.test(desc)) return "jewellery"
-          if (/swiggy(?!.*instamart)|zomato|food|restaurant|cafe|dining/.test(desc)) return "food_delivery"
-          if (/dmart|bigbasket|instamart|zepto|reliance fresh|reliance smart|more supermarket|grocery|freshtohome|stores/.test(desc)) return "grocery"
-          if (/electric|bescom|airtel|jio|bsnl|broadband|fiber|recharge|postpaid|bill|tax|bbmp/.test(desc)) return "utilities"
-          if (/fuel|petrol|diesel|indian oil|shell|hpcl|bpcl/.test(desc)) return "fuel"
-          if (/uber|ola|metro|bmrcl|flight|travel|irctc|indigo/.test(desc)) return "travel"
-          if (/apollo|pharmacy|hospital|medical|health|clinic/.test(desc)) return "healthcare"
-          if (/myntra|fashion|apparel|clothing/.test(desc)) return "fashion"
-          if (/netflix|bookmyshow|google play|cult\.fit|entertainment|spotify|prime/.test(desc)) return "entertainment"
-          if (/amazon|flipkart|ikea|decathlon|urban company|shopping|wire|international/.test(desc)) return "electronics"
-          return "general"
-        }
-
-        // Only match explicit currency-prefixed amounts or decimal monetary values (never dates/years/account numbers)
-        const currencyAmountRe = /(?:₹|Rs\.?|INR|\$)\s*([\d,]+(?:\.\d{1,2})?)/i
-        const decimalAmountRe = /\b(\d{1,3}(?:,\d{2,3})*\.\d{2})\b/
-        const dateTimeRe = /\b(\d{1,2})[-/]([A-Za-z]{3}|\d{1,2})[-/](\d{4})\s+(\d{1,2}):(\d{2})\b/
+        const currencyAmountGlobalRe = /(?:₹|Rs\.?|INR|\$)\s*(-?[\d,]+(?:\.\d{1,2})?)/gi
+        const decimalAmountGlobalRe = /\b(-?\d{1,3}(?:,\d{2,3})*\.\d{2})\b/g
 
         for (let idx = 0; idx < visualRows.length; idx++) {
           const rawRow = visualRows[idx]
           const lower = rawRow.toLowerCase()
 
-          // Skip headers, footers, account metadata, and notes
-          if (
-            lower.includes("transaction history") ||
-            lower.includes("statement period") ||
-            lower.includes("account number") ||
-            lower.includes("merchant / description") ||
-            lower.includes("currency") ||
-            lower.includes("mock / synthetic")
-          ) {
+          // Skip headers, footers, metadata, and summary/balance rows
+          if (PDF_SKIP_RE.test(lower)) {
             continue
           }
 
-          const amtMatch = rawRow.match(currencyAmountRe) || rawRow.match(decimalAmountRe)
-          if (!amtMatch) continue
+          // Collect all monetary values on the row and avoid grabbing the trailing running balance
+          const currencyMatches = Array.from(rawRow.matchAll(currencyAmountGlobalRe))
+          const decimalMatches = Array.from(rawRow.matchAll(decimalAmountGlobalRe))
+          const candidates = (currencyMatches.length > 0 ? currencyMatches : decimalMatches)
+            .map((m) => parseMoneyValue(m[1] || ""))
+            .filter((val): val is number => val !== null && Math.abs(val) > 0 && Math.abs(val) < 10000000)
 
-          const amt = parseFloat((amtMatch[1] || "").replace(/,/g, ""))
-          if (isNaN(amt) || amt <= 0 || amt >= 10000000) continue
+          if (candidates.length === 0) continue
+
+          // When 2+ amounts appear (e.g., transaction amount + running balance), take the first non-zero value
+          const amt = Math.abs(candidates[0])
+          if (!Number.isFinite(amt) || amt <= 0 || amt >= 10000000) continue
 
           const parts = rawRow.split("|").map((p) => p.trim()).filter(Boolean)
           const descRaw = parts.length >= 3 ? parts[1] : rawRow
           const modeRaw = (parts.length >= 3 ? parts[2] : "").toLowerCase()
           const descLower = descRaw.toLowerCase()
 
-          // Extract actual transaction timestamp when present
-          let txTimestamp = new Date().toISOString()
-          const dtMatch = rawRow.match(dateTimeRe)
-          if (dtMatch) {
-            const day = parseInt(dtMatch[1], 10)
-            const monToken = dtMatch[2].toLowerCase()
-            const month = monToken in monthMap ? monthMap[monToken] : parseInt(monToken, 10) - 1
-            const year = parseInt(dtMatch[3], 10)
-            const hour = parseInt(dtMatch[4], 10)
-            const minute = parseInt(dtMatch[5], 10)
-            const parsedDate = new Date(Date.UTC(year, month, day, hour, minute, 0))
-            if (!isNaN(parsedDate.getTime())) {
-              txTimestamp = parsedDate.toISOString()
-            }
-          }
+          // Support both date+time and date-only rows
+          const txTimestamp = parseStatementDate(rawRow) || new Date().toISOString()
 
-          const isInternational = /international|wire|geneva|milan|dubai|foreign|offshore|pacific mercantile|northstar/.test(descLower) || modeRaw === "wire"
+          const isInternational =
+            /international|wire|geneva|milan|dubai|foreign|offshore|pacific mercantile|northstar/.test(
+              descLower
+            ) || modeRaw === "wire"
           const isCrypto = /crypto|digital asset/.test(descLower)
           const isSuspiciousRow = isInternational || isCrypto || amt >= 100000
 
-          const paymentType = modeRaw === "upi"
-            ? (isCrypto ? "ecommerce" : "p2m")
-            : modeRaw === "wire"
+          const paymentType =
+            modeRaw === "upi"
+              ? isCrypto
+                ? "ecommerce"
+                : "p2m"
+              : modeRaw === "wire"
               ? "p2p"
               : modeRaw === "card"
-                ? (isSuspiciousRow ? "ecommerce" : "p2m")
-                : (amt > 15000 ? "p2p" : "p2m")
+              ? isSuspiciousRow
+                ? "ecommerce"
+                : "p2m"
+              : amt > 15000
+              ? "p2p"
+              : "p2m"
 
-          const merchantId = descRaw
-            .toUpperCase()
-            .replace(/[^A-Z0-9]+/g, "_")
-            .replace(/^_+|_+$/g, "")
-            .slice(0, 24) || DEFAULT_VALUES.merchant_id
+          const merchantId =
+            descRaw
+              .toUpperCase()
+              .replace(/[^A-Z0-9]+/g, "_")
+              .replace(/^_+|_+$/g, "")
+              .slice(0, 24) || DEFAULT_VALUES.merchant_id
 
           transactions.push({
             ...DEFAULT_VALUES,
@@ -388,9 +634,16 @@ export default function BatchScanPage() {
         return
       }
 
-      setParsedData(transactions.slice(0, 500))
+      setParsedData(transactions.slice(0, MAX_BATCH_ROWS))
     } catch (err: any) {
-      setError(`Failed to read document: ${err.message}`)
+      if (isChunkLoadError(err)) {
+        setChunkStale(true)
+        setError(
+          "The PDF parser module was updated since this page loaded. Reload to get the latest version."
+        )
+      } else {
+        setError(`Failed to read document: ${err?.message || "Unknown error"}`)
+      }
     } finally {
       setParsing(false)
     }
@@ -402,25 +655,25 @@ export default function BatchScanPage() {
     const sample: ParsedTransaction[] = []
 
     const safeProfiles = [
-      { cat: "food", minAmt: 60, maxAmt: 450, type: "p2m", hourRange: [9, 14], device: "android", os: "android_14" },
+      { cat: "food_delivery", minAmt: 60, maxAmt: 450, type: "p2m", hourRange: [9, 14], device: "android", os: "android_14" },
       { cat: "grocery", minAmt: 450, maxAmt: 2800, type: "p2m", hourRange: [11, 20], device: "android", os: "android_14" },
-      { cat: "retail", minAmt: 1200, maxAmt: 5400, type: "p2m", hourRange: [14, 21], device: "ios", os: "ios_17" },
+      { cat: "fashion", minAmt: 1200, maxAmt: 5400, type: "p2m", hourRange: [14, 21], device: "ios", os: "ios_17" },
       { cat: "utilities", minAmt: 1500, maxAmt: 4200, type: "bill_payment", hourRange: [10, 18], device: "android", os: "android_14" },
       { cat: "travel", minAmt: 2400, maxAmt: 8500, type: "p2m", hourRange: [12, 19], device: "ios", os: "ios_17" },
-      { cat: "food_delivery", minAmt: 220, maxAmt: 980, type: "p2m", hourRange: [19, 22], device: "android", os: "android_14" },
-      { cat: "p2p", minAmt: 2000, maxAmt: 14000, type: "p2p", hourRange: [11, 20], device: "android", os: "android_14" },
+      { cat: "healthcare", minAmt: 220, maxAmt: 1800, type: "p2m", hourRange: [10, 20], device: "android", os: "android_14" },
+      { cat: "entertainment", minAmt: 200, maxAmt: 2000, type: "p2m", hourRange: [18, 22], device: "android", os: "android_14" },
     ]
 
     const attackProfiles = [
       { cat: "electronics", amt: 68500, type: "ecommerce", city: "Dubai / Foreign", lat: 25.204, lng: 55.27, dev: "web", os: "windows", ip: "185.220.10.5", hour: 3, merch: "UNVERIFIED_INTL_TECH" },
       { cat: "crypto", amt: 94000, type: "ecommerce", city: "Dubai / Foreign", lat: 25.204, lng: 55.27, dev: "web", os: "linux", ip: "185.100.12.8", hour: 2, merch: "OFFSHORE_CRYPTO_GATE" },
       { cat: "real_estate", amt: 145000, type: "p2p", city: "Moscow", lat: 55.75, lng: 37.61, dev: "web", os: "windows", ip: "194.26.29.14", hour: 4, merch: "SUSPECT_ACCT_DRAIN" },
-      { cat: "electronics", amt: 52000, type: "ecommerce", city: "Jaipur", lat: 26.91, lng: 75.78, dev: "web", os: "windows", ip: "185.220.1.99", hour: 1, merch: "UNVERIFIED_MERCH_NIGHT" },
-      { cat: "utilities", amt: 26500, type: "p2p", city: "Pune", lat: 18.52, lng: 73.85, dev: "android", os: "android_14", ip: "103.21.44.12", hour: 23, merch: "PEER_TRANSFER_LATE" },
+      { cat: "betting", amt: 52000, type: "ecommerce", city: "Jaipur", lat: 26.91, lng: 75.78, dev: "web", os: "windows", ip: "185.220.1.99", hour: 1, merch: "UNVERIFIED_MERCH_NIGHT" },
+      { cat: "jewellery", amt: 86500, type: "p2p", city: "Pune", lat: 18.52, lng: 73.85, dev: "android", os: "android_14", ip: "103.21.44.12", hour: 23, merch: "PEER_TRANSFER_LATE" },
     ]
 
     for (let i = 0; i < count; i++) {
-      const isAttackIndex = attack && (i % 3 === 0)
+      const isAttackIndex = attack && i % 3 === 0
       const attackCase = isAttackIndex ? attackProfiles[Math.floor(i / 3) % attackProfiles.length] : null
 
       if (attackCase) {
@@ -453,8 +706,8 @@ export default function BatchScanPage() {
           merchant_category: profile.cat,
           merchant_id: `VERIFIED_M_${i + 10}`,
           location_city: cities[i % cities.length],
-          location_lat: 19.076 + (i * 0.02),
-          location_lng: 72.877 + (i * 0.02),
+          location_lat: 19.076 + i * 0.02,
+          location_lng: 72.877 + i * 0.02,
           device_type: profile.device,
           ip_address: `103.21.${i + 1}.1`,
           os_type: profile.os,
@@ -464,10 +717,13 @@ export default function BatchScanPage() {
       }
     }
 
+    setError("")
+    setChunkStale(false)
     setFileName(attack ? "Simulated_Attack_Stream.csv" : "Standard_Statement_Sample.csv")
     setParsedData(sample)
     setResults([])
     setSummary(null)
+    setExpandedRow(null)
   }
 
   const runBatchScan = async () => {
@@ -478,35 +734,29 @@ export default function BatchScanPage() {
     setBatchLoading(true)
     setError("")
     try {
-      const { data } = await api.post(
+      const { data } = await api.post<{ summary: BatchSummary; results: PredictionResult[] }>(
         "/predict/batch",
         { transactions: parsedData },
         { timeout: 120000 }
       )
       if (data && data.summary) {
         setSummary(data.summary)
-        setResults(data.results || [])
+        setResults(Array.isArray(data.results) ? data.results : [])
+        setExpandedRow(null)
       } else {
         setError("Invalid response format received from inference service.")
       }
     } catch (err: any) {
-      console.error("Batch scan error:", err)
-      const detail = err.response?.data?.detail
-      if (typeof detail === "string") {
-        setError(detail)
-      } else if (Array.isArray(detail)) {
-        setError(detail.map((d: any) => d.msg || d.message || JSON.stringify(d)).join("; "))
-      } else if (detail && typeof detail === "object") {
-        setError(JSON.stringify(detail))
-      } else if (err.code === "ECONNABORTED" || err.message?.includes("timeout")) {
-        setError("Batch inference timed out. Please try scanning fewer transactions.")
-      } else if (!err.response) {
-        setError("Unable to connect to PayGuard API server. Please check backend status.")
-      } else {
-        setError(err.message || "Batch scan execution failed. Check system logs.")
-      }
+      setError(extractApiError(err, "Batch scan execution failed. Check system logs."))
     } finally {
       setBatchLoading(false)
+    }
+  }
+
+  const handleDropzoneKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault()
+      fileInputRef.current?.click()
     }
   }
 
@@ -516,43 +766,53 @@ export default function BatchScanPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 mb-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#3b82f6]" />
-            <span className="text-[11px] font-semibold text-[#3b82f6] tracking-wider uppercase">
+            <span className="w-1.5 h-1.5 rounded-full bg-pg-accent" />
+            <span className="text-[11px] font-semibold text-pg-accent tracking-wider uppercase">
               Decision Laboratory
             </span>
-            <span className="text-neutral-600">·</span>
-            <span className="text-[11px] text-neutral-400 font-medium">Inference Engine</span>
+            <span className="text-pg-text-muted">·</span>
+            <span className="text-[11px] text-pg-text-muted font-medium">Inference Engine</span>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-pg-text-white">
             Scan & Simulate
           </h1>
-          <p className="text-[13px] text-neutral-400 mt-1">
+          <p className="text-[13px] text-pg-text-muted mt-1">
             Test single transactions interactively or upload bulk banking statements for neural risk scoring.
           </p>
         </div>
 
-        {/* Minimalist Pill Switcher */}
-        <div className="inline-flex p-1 rounded-xl bg-white/[0.03] border border-white/[0.08] backdrop-blur-md">
+        {/* Pill Switcher */}
+        <div
+          role="tablist"
+          aria-label="Scan mode"
+          className="inline-flex p-1 rounded-xl bg-pg-surface-2 border border-pg-border backdrop-blur-md"
+        >
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "simulator"}
             onClick={() => setActiveTab("simulator")}
             className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-[12px] font-medium transition-all duration-150 cursor-pointer ${
               activeTab === "simulator"
-                ? "bg-white/[0.1] text-white border border-white/[0.12] shadow-sm"
-                : "text-neutral-400 hover:text-white"
+                ? "bg-pg-accent-soft text-pg-text-bright border border-pg-border-active shadow-sm"
+                : "text-pg-text-muted hover:text-pg-text-bright"
             }`}
           >
-            <Sliders className="w-3.5 h-3.5 text-[#3b82f6]" strokeWidth={1.75} />
+            <Sliders className="w-3.5 h-3.5 text-pg-accent" strokeWidth={1.75} />
             <span>Interactive Simulator</span>
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "batch"}
             onClick={() => setActiveTab("batch")}
             className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-[12px] font-medium transition-all duration-150 cursor-pointer ${
               activeTab === "batch"
-                ? "bg-white/[0.1] text-white border border-white/[0.12] shadow-sm"
-                : "text-neutral-400 hover:text-white"
+                ? "bg-pg-accent-soft text-pg-text-bright border border-pg-border-active shadow-sm"
+                : "text-pg-text-muted hover:text-pg-text-bright"
             }`}
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-[#3b82f6]" strokeWidth={1.75} />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-pg-accent" strokeWidth={1.75} />
             <span>Batch File Scanner</span>
           </button>
         </div>
@@ -569,14 +829,16 @@ export default function BatchScanPage() {
                 Quick Scenario Presets
               </span>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                {PRESET_DEMOS.map((p, i) => (
+                {PRESET_DEMOS.map((p) => (
                   <button
-                    key={i}
+                    key={p.name}
+                    type="button"
                     onClick={() => {
-                      setSimForm(p.data as any)
-                      runSimulator(p.data as any)
+                      const presetData = { ...p.data }
+                      setSimForm(presetData)
+                      runSimulator(presetData)
                     }}
-                    className="p-3 rounded-xl border border-pg-border/60 bg-pg-surface-2/60 hover:bg-pg-surface-2 hover:border-pg-accent/40 text-left transition-all duration-150 cursor-pointer group"
+                    className="p-3 rounded-xl border border-pg-border bg-pg-surface-2/60 hover:bg-pg-surface-2 hover:border-pg-accent/40 text-left transition-all duration-150 cursor-pointer group"
                   >
                     <div className="text-[12px] font-bold text-pg-text-bright group-hover:text-pg-accent">
                       {p.name}
@@ -591,7 +853,7 @@ export default function BatchScanPage() {
 
             {/* Parameter Inputs */}
             <GlassCard className="flex flex-col gap-5">
-              <div className="flex items-center justify-between pb-3 border-b border-pg-border/50">
+              <div className="flex items-center justify-between pb-3 border-b border-pg-border/60">
                 <h3 className="text-[14px] font-semibold text-pg-text-bright">
                   Transaction Parameters
                 </h3>
@@ -600,40 +862,56 @@ export default function BatchScanPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-[12px] font-medium text-pg-text-bright mb-1.5">
+                  <label
+                    htmlFor="sim-amount"
+                    className="block text-[12px] font-medium text-pg-text-bright mb-1.5"
+                  >
                     Amount (₹ INR)
                   </label>
                   <input
+                    id="sim-amount"
                     type="number"
+                    min="1"
+                    step="any"
                     value={simForm.amount}
-                    onChange={(e) => setSimForm({ ...simForm, amount: parseFloat(e.target.value) || 0 })}
+                    onChange={(e) => {
+                      const parsed = parseFloat(e.target.value)
+                      setSimForm({ ...simForm, amount: Number.isFinite(parsed) ? parsed : 0 })
+                    }}
                     className="w-full ios-glass-input p-3 text-pg-text-bright text-[14px] font-semibold"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[12px] font-medium text-pg-text-bright mb-1.5">
+                  <label
+                    htmlFor="sim-category"
+                    className="block text-[12px] font-medium text-pg-text-bright mb-1.5"
+                  >
                     Merchant Category
                   </label>
                   <select
+                    id="sim-category"
                     value={simForm.merchant_category}
                     onChange={(e) => setSimForm({ ...simForm, merchant_category: e.target.value })}
                     className="w-full ios-glass-input p-3 text-pg-text-bright text-[14px] cursor-pointer"
                   >
-                    <option value="food">Food & Dining</option>
-                    <option value="retail">Retail & Shopping</option>
-                    <option value="electronics">Luxury Electronics</option>
-                    <option value="utilities">Utility Bills</option>
-                    <option value="travel">Travel & Aviation</option>
-                    <option value="general">General Transfer</option>
+                    {CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-[12px] font-medium text-pg-text-bright mb-1.5">
+                  <label
+                    htmlFor="sim-payment-type"
+                    className="block text-[12px] font-medium text-pg-text-bright mb-1.5"
+                  >
                     Payment Method
                   </label>
                   <select
+                    id="sim-payment-type"
                     value={simForm.payment_type}
                     onChange={(e) => setSimForm({ ...simForm, payment_type: e.target.value })}
                     className="w-full ios-glass-input p-3 text-pg-text-bright text-[14px] cursor-pointer"
@@ -641,14 +919,19 @@ export default function BatchScanPage() {
                     <option value="p2m">P2M (Person to Merchant)</option>
                     <option value="p2p">P2P (Peer to Peer)</option>
                     <option value="ecommerce">Online / E-Commerce</option>
+                    <option value="bill_payment">Bill Payment</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-[12px] font-medium text-pg-text-bright mb-1.5">
+                  <label
+                    htmlFor="sim-bank"
+                    className="block text-[12px] font-medium text-pg-text-bright mb-1.5"
+                  >
                     Issuing Bank
                   </label>
                   <select
+                    id="sim-bank"
                     value={simForm.bank_name}
                     onChange={(e) => setSimForm({ ...simForm, bank_name: e.target.value })}
                     className="w-full ios-glass-input p-3 text-pg-text-bright text-[14px] cursor-pointer"
@@ -662,10 +945,14 @@ export default function BatchScanPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[12px] font-medium text-pg-text-bright mb-1.5">
+                  <label
+                    htmlFor="sim-device"
+                    className="block text-[12px] font-medium text-pg-text-bright mb-1.5"
+                  >
                     Client Device
                   </label>
                   <select
+                    id="sim-device"
                     value={simForm.device_type}
                     onChange={(e) => setSimForm({ ...simForm, device_type: e.target.value })}
                     className="w-full ios-glass-input p-3 text-pg-text-bright text-[14px] cursor-pointer"
@@ -678,10 +965,14 @@ export default function BatchScanPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[12px] font-medium text-pg-text-bright mb-1.5">
+                  <label
+                    htmlFor="sim-city"
+                    className="block text-[12px] font-medium text-pg-text-bright mb-1.5"
+                  >
                     Originating City
                   </label>
                   <input
+                    id="sim-city"
                     type="text"
                     value={simForm.location_city}
                     onChange={(e) => setSimForm({ ...simForm, location_city: e.target.value })}
@@ -691,15 +982,19 @@ export default function BatchScanPage() {
               </div>
 
               {simError && (
-                <div className="p-3 rounded-xl bg-pg-red-soft text-pg-red text-[12px] border border-pg-red/20">
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-pg-red-soft text-pg-red text-[12px] border border-pg-red/25"
+                >
                   {simError}
                 </div>
               )}
 
               <button
+                type="button"
                 onClick={() => runSimulator()}
                 disabled={simLoading}
-                className="ios-glass-button-primary w-full py-3.5 text-[14px] flex items-center justify-center gap-2 mt-2"
+                className="ios-glass-button-primary w-full py-3.5 text-[14px] flex items-center justify-center gap-2 mt-2 disabled:opacity-60"
               >
                 {simLoading ? (
                   <>
@@ -719,14 +1014,23 @@ export default function BatchScanPage() {
           {/* Results Side */}
           <div className="lg:col-span-5 flex flex-col gap-6">
             <GlassCard className="flex flex-col p-6 min-h-[480px]">
-              <div className="flex items-center justify-between pb-3 border-b border-pg-border/50 mb-6">
+              <div className="flex items-center justify-between pb-3 border-b border-pg-border/60 mb-6">
                 <div>
                   <h3 className="text-[15px] font-semibold text-pg-text-bright">
                     Risk Assessment & Decision
                   </h3>
                   <span className="text-[11px] text-pg-text-muted">Automated Fraud Screening</span>
                 </div>
-                {simResult && <RiskBadge level={simResult.prediction} size="lg" />}
+                {simResult && (
+                  <RiskBadge
+                    level={getRiskLevelLabel(
+                      simResult.prediction,
+                      simResult.risk_level,
+                      simResult.risk_score
+                    )}
+                    size="lg"
+                  />
+                )}
               </div>
 
               {!simResult && !simLoading ? (
@@ -746,27 +1050,24 @@ export default function BatchScanPage() {
                     Evaluating Risk Factors & Deviation...
                   </p>
                 </div>
-              ) : (
+              ) : simResult ? (
                 <div className="flex flex-col gap-6 animate-fadeIn">
                   {/* Gauge Metric */}
-                  <div className="p-5 rounded-2xl bg-gradient-to-br from-pg-surface-2 to-pg-surface-3 border border-pg-border/80 flex items-center justify-between">
+                  <div className="p-5 rounded-2xl bg-gradient-to-br from-pg-surface-2 to-pg-surface-3 border border-pg-border flex items-center justify-between">
                     <div>
                       <div className="text-[11px] font-semibold text-pg-text-muted uppercase tracking-wider">
                         Risk Probability
                       </div>
                       <div
-                        className={`text-4xl font-extrabold tracking-tight mt-1 ${
-                          simResult.risk_score >= 50
-                            ? "text-pg-red"
-                            : simResult.risk_score >= 25
-                            ? "text-pg-amber"
-                            : "text-pg-green"
-                        }`}
+                        className={`text-4xl font-extrabold tracking-tight mt-1 ${getRiskColorClass(
+                          simResult.risk_score
+                        )}`}
                       >
                         {simResult.risk_score}%
                       </div>
                       <div className="text-[11px] text-pg-text-muted mt-1">
-                        Assessed Risk Level: <strong className="capitalize">{simResult.risk_level}</strong>
+                        Assessed Risk Level:{" "}
+                        <strong className="capitalize">{simResult.risk_level}</strong>
                       </div>
                     </div>
 
@@ -775,7 +1076,9 @@ export default function BatchScanPage() {
                         Deviation Factor
                       </div>
                       <div className="text-[14px] font-bold font-mono text-pg-text-bright mt-1">
-                        {simResult.anomaly_score?.toFixed(3)}
+                        {typeof simResult.anomaly_score === "number"
+                          ? simResult.anomaly_score.toFixed(3)
+                          : "—"}
                       </div>
                       <span
                         className={`inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${
@@ -789,68 +1092,22 @@ export default function BatchScanPage() {
                     </div>
                   </div>
 
-                  {/* Feature Impact */}
-                  {simResult.shap_explanation && (
-                    <div className="flex flex-col gap-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[12px] font-semibold text-pg-text-bright">
-                          Primary Risk Factors
-                        </span>
-                        <span className="text-[10px] text-pg-text-muted">Signal Impact</span>
-                      </div>
+                  {/* Shared TreeSHAP Breakdown */}
+                  <ShapBreakdown
+                    shap={simResult.shap_explanation}
+                    summary={simResult.shap_summary}
+                    compact
+                    maxItems={6}
+                  />
 
-                      <div className="space-y-2.5 max-h-[220px] overflow-y-auto pr-1">
-                        {Object.entries(simResult.shap_explanation)
-                          .map(([feat, imp]: [string, any]) => {
-                            const val = typeof imp === "number" ? imp : (imp && typeof imp === "object" && "shap_value" in imp ? (imp as any).shap_value : parseFloat(String(imp)) || 0)
-                            return { feat, val }
-                          })
-                          .sort((a, b) => Math.abs(b.val) - Math.abs(a.val))
-                          .slice(0, 6)
-                          .map(({ feat, val }, idx) => (
-                            <div key={idx} className="flex flex-col gap-1 text-[11px]">
-                              <div className="flex justify-between">
-                                <span className="text-pg-text-muted font-medium truncate max-w-[180px]">
-                                  {feat}
-                                </span>
-                                <span
-                                  className={`font-semibold font-mono ${
-                                    val > 0 ? "text-pg-red" : "text-pg-green"
-                                  }`}
-                                >
-                                  {val > 0 ? `+${val.toFixed(3)} (Threat)` : `${val.toFixed(3)} (Safe)`}
-                                </span>
-                              </div>
-                              <div className="w-full h-1.5 rounded-full bg-pg-surface-3 overflow-hidden flex">
-                                <div className="w-1/2 flex justify-end">
-                                  {val < 0 && (
-                                    <div
-                                      className="h-full bg-pg-green rounded-full"
-                                      style={{ width: `${Math.min(100, Math.abs(val) * 30)}%` }}
-                                    />
-                                  )}
-                                </div>
-                                <div className="w-1/2 flex justify-start">
-                                  {val > 0 && (
-                                    <div
-                                      className="h-full bg-pg-red rounded-full"
-                                      style={{ width: `${Math.min(100, val * 30)}%` }}
-                                    />
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="p-3 rounded-xl bg-pg-surface-2 border border-pg-border/60 text-[11px] text-pg-text-muted flex items-center justify-between">
+                  <div className="p-3 rounded-xl bg-pg-surface-2 border border-pg-border text-[11px] text-pg-text-muted flex items-center justify-between gap-2">
                     <span>Transaction Token:</span>
-                    <span className="font-mono text-pg-accent font-semibold">{simResult.transaction_id}</span>
+                    <span className="font-mono text-pg-accent font-semibold truncate">
+                      {simResult.transaction_id}
+                    </span>
                   </div>
                 </div>
-              )}
+              ) : null}
             </GlassCard>
           </div>
         </div>
@@ -865,14 +1122,20 @@ export default function BatchScanPage() {
               ref={fileInputRef}
               type="file"
               accept=".csv,.pdf"
+              aria-label="Upload CSV or PDF bank statement"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0]
                 if (f) handleFile(f)
+                e.target.value = ""
               }}
             />
 
             <div
+              role="button"
+              tabIndex={0}
+              aria-label="Drop or browse CSV or PDF statement file"
+              onKeyDown={handleDropzoneKeyDown}
               onDrop={(e) => {
                 e.preventDefault()
                 setDragActive(false)
@@ -888,22 +1151,22 @@ export default function BatchScanPage() {
               className={`
                 w-full max-w-[700px] border border-dashed rounded-xl p-8
                 flex flex-col items-center justify-center gap-3 cursor-pointer
-                transition-all duration-200
+                transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-pg-accent/50
                 ${
                   dragActive
-                    ? "border-[#3b82f6] bg-[#3b82f6]/5"
-                    : "border-white/[0.14] hover:border-[#3b82f6]/40 bg-white/[0.015]"
+                    ? "border-pg-accent bg-pg-accent-soft"
+                    : "border-pg-border-hover hover:border-pg-accent/50 bg-pg-surface-2/40"
                 }
               `}
             >
-              <div className="w-11 h-11 rounded-lg bg-[#3b82f6]/10 border border-[#3b82f6]/20 text-[#3b82f6] flex items-center justify-center mb-1">
+              <div className="w-11 h-11 rounded-lg bg-pg-accent-soft border border-pg-accent/25 text-pg-accent flex items-center justify-center mb-1">
                 <Upload className="w-5 h-5" strokeWidth={1.75} />
               </div>
-              <h3 className="text-[15px] font-semibold text-white">
+              <h3 className="text-[15px] font-semibold text-pg-text-white">
                 {fileName ? fileName : "Drop bank statement or transaction CSV here"}
               </h3>
-              <p className="text-[12px] text-neutral-400 max-w-[420px]">
-                Accepts standard CSV statement exports and PDF bank account transaction records up to 500 rows.
+              <p className="text-[12px] text-pg-text-muted max-w-[440px]">
+                Accepts CSV exports and PDF statements up to 10 MB, 50 pages, and 500 transactions.
               </p>
               <span className="mt-2 ios-glass-button-primary px-3.5 py-1.5 text-[12px] flex items-center gap-1.5">
                 {parsing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -913,35 +1176,50 @@ export default function BatchScanPage() {
 
             {/* Quick Demo Batch Loaders */}
             <div className="flex flex-wrap items-center justify-center gap-2.5 mt-6">
-              <span className="text-[11px] font-medium text-neutral-400 uppercase tracking-wider">
+              <span className="text-[11px] font-medium text-pg-text-muted uppercase tracking-wider">
                 Or Try Sample Statements:
               </span>
               <button
+                type="button"
                 onClick={() => loadSampleBatch(15, false)}
-                className="ios-glass-button px-3 py-1.5 text-[12px] text-white hover:border-[#3b82f6]/40"
+                className="ios-glass-button px-3 py-1.5 text-[12px] hover:border-pg-accent/40"
               >
                 Sample Bank Statement (15 txs)
               </button>
               <button
+                type="button"
                 onClick={() => loadSampleBatch(20, true)}
-                className="ios-glass-button px-3 py-1.5 text-[12px] text-rose-400 hover:border-rose-500/40"
+                className="ios-glass-button px-3 py-1.5 text-[12px] text-pg-red hover:border-pg-red/40"
               >
                 Simulated Attack Stream (20 txs)
               </button>
             </div>
 
             {error && (
-              <div className="mt-4 p-3 rounded-xl bg-rose-500/10 text-rose-400 text-[12px] border border-rose-500/20 max-w-[600px] text-left">
-                {String(error)}
+              <div
+                role="alert"
+                className="mt-4 p-3 rounded-xl bg-pg-red-soft text-pg-red text-[12px] border border-pg-red/25 max-w-[600px] text-left flex flex-col gap-2"
+              >
+                <span>{error}</span>
+                {chunkStale && (
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pg-accent text-white text-[11px] font-medium cursor-pointer hover:opacity-90"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Reload Latest Version</span>
+                  </button>
+                )}
               </div>
             )}
           </GlassCard>
 
           {/* Action Row when data parsed */}
           {parsedData.length > 0 && (
-            <div className="flex items-center justify-between p-4 rounded-2xl bg-pg-surface border border-pg-border shadow-sm">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl bg-pg-surface border border-pg-border shadow-sm">
               <div className="flex items-center gap-3">
-                <FileText className="w-5 h-5 text-pg-accent" />
+                <FileText className="w-5 h-5 text-pg-accent shrink-0" />
                 <div>
                   <div className="text-[13px] font-bold text-pg-text-bright">
                     {parsedData.length} Transactions Staged for Analysis
@@ -952,19 +1230,23 @@ export default function BatchScanPage() {
 
               <div className="flex items-center gap-3">
                 <button
+                  type="button"
                   onClick={() => {
                     setParsedData([])
                     setResults([])
                     setSummary(null)
+                    setExpandedRow(null)
+                    setFileName("")
                   }}
                   className="ios-glass-button text-pg-text-muted px-3 py-2 text-[12px]"
                 >
                   Clear
                 </button>
                 <button
+                  type="button"
                   onClick={runBatchScan}
                   disabled={batchLoading}
-                  className="ios-glass-button-primary px-5 py-2 text-[13px] flex items-center gap-2"
+                  className="ios-glass-button-primary px-5 py-2 text-[13px] flex items-center gap-2 disabled:opacity-60"
                 >
                   {batchLoading ? (
                     <>
@@ -982,24 +1264,44 @@ export default function BatchScanPage() {
             </div>
           )}
 
-          {/* Summary Cards */}
+          {/* Summary Cards (includes Flagged / Review) */}
           {summary && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 animate-fadeIn">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 animate-fadeIn">
               <GlassCard className="p-4">
-                <span className="text-[11px] text-pg-text-muted uppercase font-semibold">Analyzed</span>
-                <div className="text-2xl font-bold text-pg-text-white mt-1">{summary.total_analyzed}</div>
+                <span className="text-[11px] text-pg-text-muted uppercase font-semibold">
+                  Analyzed
+                </span>
+                <div className="text-2xl font-bold text-pg-text-white mt-1">
+                  {summary.total_analyzed}
+                </div>
               </GlassCard>
               <GlassCard className="p-4">
                 <span className="text-[11px] text-pg-green uppercase font-semibold">Approved</span>
-                <div className="text-2xl font-bold text-pg-green mt-1">{summary.total_approved}</div>
+                <div className="text-2xl font-bold text-pg-green mt-1">
+                  {summary.total_approved}
+                </div>
               </GlassCard>
               <GlassCard className="p-4">
-                <span className="text-[11px] text-pg-red uppercase font-semibold">Threats Blocked</span>
+                <span className="text-[11px] text-pg-amber uppercase font-semibold">
+                  Review (Flagged)
+                </span>
+                <div className="text-2xl font-bold text-pg-amber mt-1">
+                  {summary.total_flagged ?? 0}
+                </div>
+              </GlassCard>
+              <GlassCard className="p-4">
+                <span className="text-[11px] text-pg-red uppercase font-semibold">
+                  Threats Blocked
+                </span>
                 <div className="text-2xl font-bold text-pg-red mt-1">{summary.total_blocked}</div>
               </GlassCard>
               <GlassCard className="p-4">
-                <span className="text-[11px] text-pg-accent uppercase font-semibold">Mean Risk Score</span>
-                <div className="text-2xl font-bold text-pg-accent mt-1">{summary.avg_risk_score}%</div>
+                <span className="text-[11px] text-pg-accent uppercase font-semibold">
+                  Mean Risk Score
+                </span>
+                <div className="text-2xl font-bold text-pg-accent mt-1">
+                  {summary.avg_risk_score}%
+                </div>
               </GlassCard>
             </div>
           )}
@@ -1009,7 +1311,9 @@ export default function BatchScanPage() {
             <GlassCard className="p-0 overflow-hidden flex flex-col">
               <div className="p-4 border-b border-pg-border flex items-center justify-between">
                 <h3 className="text-[14px] font-semibold text-pg-text-bright">Inference Results</h3>
-                <span className="text-[11px] text-pg-text-muted">{results.length} rows evaluated</span>
+                <span className="text-[11px] text-pg-text-muted">
+                  {results.length} rows evaluated
+                </span>
               </div>
 
               <div className="overflow-x-auto">
@@ -1024,75 +1328,99 @@ export default function BatchScanPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {results.map((r, i) => (
-                      <Fragment key={i}>
-                        <tr
-                          onClick={() => setExpandedRow(expandedRow === i ? null : i)}
-                          className="border-b border-pg-border/30 text-[12px] hover:bg-pg-surface-2/40 transition-colors cursor-pointer"
-                        >
-                          <td className="py-3 px-4 font-mono text-pg-accent font-semibold">{r.transaction_id}</td>
-                          <td className="py-3 px-4 text-center">
-                            <span
-                              className={`font-mono font-bold ${
-                                r.risk_score >= 60
-                                  ? "text-pg-red"
-                                  : r.risk_score >= 25
-                                  ? "text-pg-amber"
-                                  : "text-pg-green"
-                              }`}
-                            >
-                              {r.risk_score}%
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                                r.is_anomaly
-                                  ? "bg-pg-red-soft text-pg-red border border-pg-red/20"
-                                  : "bg-pg-green-soft text-pg-green border border-pg-green/20"
-                              }`}
-                            >
-                              {r.is_anomaly ? "Outlier" : "Normal"}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            <RiskBadge level={r.prediction} size="sm" />
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            <button className="text-pg-text-muted hover:text-pg-text-bright">
-                              {expandedRow === i ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                            </button>
-                          </td>
-                        </tr>
+                    {results.map((r) => {
+                      const rowKey = r.transaction_id
+                      const isExpanded = expandedRow === rowKey
+                      const toggleRow = () =>
+                        setExpandedRow((prev) => (prev === rowKey ? null : rowKey))
+                      const onRowKeyDown = (e: KeyboardEvent<HTMLTableRowElement>) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault()
+                          toggleRow()
+                        }
+                      }
+                      const badgeLevel = getRiskLevelLabel(
+                        r.prediction,
+                        r.risk_level,
+                        r.risk_score
+                      )
 
-                        {expandedRow === i && r.shap_explanation && (
-                          <tr className="bg-pg-surface-2/30 border-b border-pg-border/50">
-                            <td colSpan={5} className="p-4">
-                              <div className="rounded-xl border border-pg-border p-4 bg-pg-surface/80">
-                                <div className="text-[11px] font-semibold text-pg-text-muted uppercase tracking-wider mb-2">
-                                  Primary Risk Factors
-                                </div>
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-                                  {Object.entries(r.shap_explanation)
-                                    .slice(0, 6)
-                                    .map(([f, v], idx) => {
-                                      const numVal = typeof v === "number" ? v : (v && typeof v === "object" && "shap_value" in v ? (v as any).shap_value : parseFloat(String(v)) || 0)
-                                      return (
-                                        <div key={idx} className="flex justify-between">
-                                          <span className="text-pg-text-muted">{f}:</span>
-                                          <span className={numVal > 0 ? "text-pg-red font-semibold" : "text-pg-green font-semibold"}>
-                                            {numVal > 0 ? `+${numVal.toFixed(3)}` : numVal.toFixed(3)}
-                                          </span>
-                                        </div>
-                                      )
-                                    })}
-                                </div>
-                              </div>
+                      return (
+                        <Fragment key={rowKey}>
+                          <tr
+                            role="button"
+                            tabIndex={0}
+                            aria-expanded={isExpanded}
+                            onClick={toggleRow}
+                            onKeyDown={onRowKeyDown}
+                            className="border-b border-pg-border/40 text-[12px] hover:bg-pg-surface-2/50 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-pg-accent/40 transition-colors cursor-pointer"
+                          >
+                            <td className="py-3 px-4 font-mono text-pg-accent font-semibold">
+                              {r.transaction_id}
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <span
+                                className={`font-mono font-bold ${getRiskColorClass(
+                                  r.risk_score
+                                )}`}
+                              >
+                                {r.risk_score}%
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                  r.is_anomaly
+                                    ? "bg-pg-red-soft text-pg-red border border-pg-red/20"
+                                    : "bg-pg-green-soft text-pg-green border border-pg-green/20"
+                                }`}
+                              >
+                                {r.is_anomaly ? "Outlier" : "Normal"}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <RiskBadge level={badgeLevel} size="sm" />
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              <button
+                                type="button"
+                                aria-label={
+                                  isExpanded
+                                    ? `Collapse explanation for ${r.transaction_id}`
+                                    : `Expand explanation for ${r.transaction_id}`
+                                }
+                                aria-expanded={isExpanded}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  toggleRow()
+                                }}
+                                className="p-1 rounded text-pg-text-muted hover:text-pg-text-bright cursor-pointer"
+                              >
+                                {isExpanded ? (
+                                  <ChevronUp className="w-4 h-4" />
+                                ) : (
+                                  <ChevronDown className="w-4 h-4" />
+                                )}
+                              </button>
                             </td>
                           </tr>
-                        )}
-                      </Fragment>
-                    ))}
+
+                          {isExpanded && (
+                            <tr className="bg-pg-surface-2/30 border-b border-pg-border/50">
+                              <td colSpan={5} className="p-4">
+                                <div className="rounded-xl border border-pg-border p-4 bg-pg-surface/90">
+                                  <ShapBreakdown
+                                    shap={r.shap_explanation}
+                                    summary={r.shap_summary}
+                                    title={`Risk Factor Breakdown — ${r.transaction_id}`}
+                                  />
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>

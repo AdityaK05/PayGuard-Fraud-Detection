@@ -1,23 +1,25 @@
 """
 PayGuard Backend – Transactions Router
 ========================================
-API endpoints for transaction submission, history, and dashboard.
+API endpoints for transaction submission, review, history, and dashboard.
 """
 
-from typing import Annotated
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from src.main import limiter
 
 from src.core.database import get_db
 from src.core.dependencies import get_current_user
 from src.core.models import User
+from src.core.security import limiter
 from src.transactions.schemas import (
     BatchPredictionResponse,
     BatchTransactionCreate,
     DashboardStats,
     PredictionResultResponse,
+    ReviewDecisionRequest,
+    ReviewDecisionResponse,
     TransactionCreate,
     TransactionHistoryResponse,
 )
@@ -42,10 +44,7 @@ async def predict_transaction(
     Submit a UPI transaction for real-time fraud analysis.
 
     Pipeline: Preprocess → Feature Engineer → Isolation Forest →
-    XGBoost → Risk Score → Decision Engine → Response
-
-    Returns the full prediction result including risk score (0–100),
-    fraud probability, SHAP explanation, and approve/block decision.
+    XGBoost → Risk Score → SHAP Explanation → Decision Engine → Response
     """
     service = TransactionService(db)
     result = await service.create_and_predict(
@@ -60,6 +59,7 @@ async def predict_transaction(
     response_model=BatchPredictionResponse,
     summary="Submit a batch of transactions for fraud prediction",
 )
+@limiter.limit("10/minute")
 async def predict_batch(
     request: Request,
     body: BatchTransactionCreate,
@@ -67,13 +67,7 @@ async def predict_batch(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """
-    Submit multiple transactions for batch fraud analysis.
-
-    Accepts up to 500 transactions at once. Each is processed through the
-    full ML pipeline (Preprocess → Feature Engineer → Isolation Forest →
-    XGBoost → Risk Score → Decision Engine).
-
-    Returns per-row predictions and aggregate summary statistics.
+    Submit up to 500 transactions for vectorized batch fraud analysis.
     """
     service = TransactionService(db)
     tx_dicts = [tx.model_dump() for tx in body.transactions]
@@ -91,13 +85,17 @@ async def get_transactions(
     db: Annotated[AsyncSession, Depends(get_db)],
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
+    search: Optional[str] = Query(None, max_length=100),
+    status: Optional[str] = Query(None, pattern="^(approved|review|blocked|pending)$"),
 ):
-    """Get paginated transaction history for the authenticated user."""
+    """Get paginated, optionally filtered transaction history for the authenticated user."""
     service = TransactionService(db)
     return await service.get_user_transactions(
         user_id=current_user.id,
         page=page,
         per_page=per_page,
+        search=search,
+        status_filter=status,
     )
 
 
@@ -111,6 +109,8 @@ async def get_history(
     db: Annotated[AsyncSession, Depends(get_db)],
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
+    search: Optional[str] = Query(None, max_length=100),
+    status: Optional[str] = Query(None, pattern="^(approved|review|blocked|pending)$"),
 ):
     """Alias for /transactions endpoint."""
     service = TransactionService(db)
@@ -118,7 +118,34 @@ async def get_history(
         user_id=current_user.id,
         page=page,
         per_page=per_page,
+        search=search,
+        status_filter=status,
     )
+
+
+@router.patch(
+    "/transactions/{transaction_id}/review",
+    response_model=ReviewDecisionResponse,
+    summary="Approve or block a transaction during review",
+)
+async def review_transaction(
+    transaction_id: str,
+    body: ReviewDecisionRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """
+    Update a transaction's status (`approved` or `blocked`) and record feedback.
+    Users may review their own transactions; analysts and admins may review any.
+    """
+    service = TransactionService(db)
+    result = await service.review_transaction(
+        user=current_user,
+        transaction_id=transaction_id,
+        decision=body.decision,
+        comment=body.comment,
+    )
+    return ReviewDecisionResponse(**result)
 
 
 @router.get(
@@ -129,7 +156,11 @@ async def get_history(
 async def get_dashboard(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    time_range: str = Query("7d", alias="range", pattern="^(24h|7d|30d)$"),
 ):
-    """Get dashboard summary statistics for the authenticated user."""
+    """Get dashboard summary statistics and time-bucketed activity for the authenticated user."""
     service = TransactionService(db)
-    return await service.get_dashboard_stats(user_id=current_user.id)
+    return await service.get_dashboard_stats(
+        user_id=current_user.id,
+        time_range=time_range,
+    )

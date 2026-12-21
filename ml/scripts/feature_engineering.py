@@ -1,11 +1,44 @@
 """
-PayGuard ML – Feature Engineering Module
+PayGuard ML – Feature Engineering Module (v3.0.0)
+==================================================
+Computes temporal (including cyclic sin/cos), monetary deviation, category
+risk, and strictly chronological per-user behavioral context features.
 """
 
-import os
+from typing import Optional
+
 import numpy as np
 import pandas as pd
-from typing import Optional
+
+from preprocessing import CATEGORY_ALIASES
+
+CATEGORY_LIMITS = {
+    "grocery": (1500, 12000),
+    "food_delivery": (500, 3500),
+    "entertainment": (1000, 6000),
+    "utilities": (2000, 15000),
+    "fuel": (2000, 10000),
+    "fashion": (3000, 22000),
+    "electronics": (15000, 100000),
+    "travel": (10000, 80000),
+    "healthcare": (5000, 50000),
+    "education": (20000, 150000),
+    "jewellery": (30000, 300000),
+    "real_estate": (50000, 500000),
+    "insurance": (10000, 50000),
+    "gaming": (1000, 12000),
+    "charity": (1000, 10000),
+    "crypto": (40000, 400000),
+    "betting": (5000, 45000),
+}
+
+PHYSICAL_CATEGORIES = {"grocery", "fashion", "electronics", "jewellery", "fuel"}
+RISKY_CATEGORIES = {"jewellery", "real_estate", "gaming", "crypto", "betting"}
+
+
+def _normalize_cat_series(series: pd.Series) -> pd.Series:
+    return series.fillna("unknown").astype(str).str.strip().str.lower().replace(CATEGORY_ALIASES)
+
 
 class FeatureEngineer:
     def __init__(self):
@@ -13,131 +46,104 @@ class FeatureEngineer:
 
     def transform(self, df: pd.DataFrame, raw_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
         df = df.copy()
-        ref = raw_df if raw_df is not None else df
-        
-        # New Feature: Hour of Day
+        ref = raw_df.copy() if raw_df is not None else df.copy()
+
+        # ── Temporal signals ───────────────────────────────────────
         if "timestamp" in ref.columns:
-            # Convert to datetime if it's string
-            timestamps = pd.to_datetime(ref["timestamp"], format='mixed', utc=True)
-            df["hour"] = timestamps.dt.hour
-            # New Feature: Is Late Night (11 PM - 4 AM)
-            df["is_late_night"] = df["hour"].apply(lambda h: 1 if h >= 23 or h <= 4 else 0)
+            timestamps = pd.to_datetime(ref["timestamp"], format="mixed", utc=True, errors="coerce")
+            hours = timestamps.dt.hour.fillna(12).astype(int)
         else:
-            df["hour"] = 12
-            df["is_late_night"] = 0
-            
-        CATEGORY_LIMITS = {
-            "grocery": (1500, 10000), "food_delivery": (500, 3000), "entertainment": (1000, 5000),
-            "utilities": (2000, 15000), "fuel": (2000, 10000), "fashion": (3000, 20000),
-            "electronics": (15000, 100000), "travel": (10000, 80000), "healthcare": (5000, 50000),
-            "education": (20000, 150000), "jewellery": (30000, 300000), "real_estate": (50000, 500000),
-            "insurance": (10000, 50000), "gaming": (1000, 10000), "charity": (1000, 10000),
-            "crypto": (50000, 500000), "betting": (5000, 50000),
-        }
-            
-        # New Feature: High Amount Flag & Amount vs Category Average
+            timestamps = pd.Series(pd.NaT, index=ref.index)
+            hours = pd.Series(12, index=ref.index)
+
+        df["hour"] = hours
+        df["hour_sin"] = np.sin(2 * np.pi * hours / 24.0)
+        df["hour_cos"] = np.cos(2 * np.pi * hours / 24.0)
+        df["is_late_night"] = ((hours >= 23) | (hours <= 4)).astype(int)
+
+        # ── Category normalization & monetary ratios ───────────────
+        if "merchant_category" in ref.columns:
+            norm_cat = _normalize_cat_series(ref["merchant_category"])
+        else:
+            norm_cat = pd.Series("unknown", index=ref.index)
+
         if "amount" in ref.columns:
-            df["is_high_amount"] = (ref["amount"] > 50000).astype(int)
-            if "merchant_category" in ref.columns:
-                def get_cat_mean(cat):
-                    c = str(cat).lower()
-                    if c == "groceries": c = "grocery"
-                    return CATEGORY_LIMITS.get(c, (2000, 20000))[0]
-                
-                # Map the mean amount for the category
-                category_means = ref["merchant_category"].map(get_cat_mean)
-                # Ratio of actual amount to category average
-                df["amount_vs_category_avg"] = ref["amount"] / category_means
-            else:
-                df["amount_vs_category_avg"] = ref["amount"] / 2000.0
+            amounts = pd.to_numeric(ref["amount"], errors="coerce").fillna(0.0).clip(lower=0.0)
+            df["is_high_amount"] = (amounts > 50000).astype(int)
+            cat_means = norm_cat.map(lambda c: CATEGORY_LIMITS.get(c, (2000, 20000))[0]).astype(float)
+            df["amount_vs_category_avg"] = (amounts / cat_means.clip(lower=1.0)).clip(upper=200.0)
+            df["log_amount_vs_cat"] = np.log1p(df["amount_vs_category_avg"])
         else:
             df["is_high_amount"] = 0
-            df["amount_vs_category_avg"] = 0
-            
-        # New Feature: Is unusual hour for physical retail
-        if "merchant_category" in ref.columns and "hour" in df.columns:
-            physical_categories = ["grocery", "groceries", "fashion", "electronics", "jewellery", "fuel"]
-            df["is_unusual_hour_for_category"] = (
-                ref["merchant_category"].str.lower().isin(physical_categories) & 
-                df["is_late_night"].astype(bool)
-            ).astype(int)
-        else:
-            df["is_unusual_hour_for_category"] = 0
-            
-        # New Feature: Risky Merchant Category
-        risky_categories = ["jewellery", "real_estate", "gaming", "crypto", "betting"]
-        if "merchant_category" in ref.columns:
-            df["is_risky_merchant"] = ref["merchant_category"].isin(risky_categories).astype(int)
-        else:
-            df["is_risky_merchant"] = 0
-            
-        # New Features: Behavioral Context (New IP, New Device, New Merchant)
-        if "user_id" in ref.columns:
-            # We sort by timestamp to do cumulative counts properly if it's the full training set
-            if "timestamp" in ref.columns:
-                ref_sorted = ref.sort_values(["user_id", "timestamp"])
-            else:
-                ref_sorted = ref
-                
-            if "ip_address" in ref.columns:
-                # Cumulative count of this IP for this user prior to this transaction
-                cum_ip = ref_sorted.groupby(["user_id", "ip_address"]).cumcount()
-                # If cumcount == 0, it's the first time they used this IP
-                df["is_new_ip"] = (cum_ip == 0).astype(int).reindex(df.index)
-            else:
-                df["is_new_ip"] = 1
-                
-            if "device_type" in ref.columns and "os_type" in ref.columns:
-                # Combine to device signature
-                device_sig = ref_sorted["device_type"].astype(str) + "_" + ref_sorted["os_type"].astype(str)
-                cum_device = device_sig.groupby(ref_sorted["user_id"]).cumcount() # Wait, no, group by user_id AND device_sig
-                cum_device = ref_sorted.assign(sig=device_sig).groupby(["user_id", "sig"]).cumcount()
-                df["is_new_device"] = (cum_device == 0).astype(int).reindex(df.index)
-            else:
-                df["is_new_device"] = 1
-                
-            if "merchant_id" in ref.columns:
-                cum_merch = ref_sorted.groupby(["user_id", "merchant_id"]).cumcount()
-                df["is_new_merchant"] = (cum_merch == 0).astype(int).reindex(df.index)
-            else:
-                df["is_new_merchant"] = 1
-                
-            # Unusual Category
-            if "merchant_category" in ref.columns:
-                cum_cat = ref_sorted.groupby(["user_id", "merchant_category"]).cumcount()
-                df["is_new_category"] = (cum_cat == 0).astype(int).reindex(df.index)
-            else:
-                df["is_new_category"] = 1
-                
-        else:
-            # If no user_id (e.g. single prediction without history), assume worst-case for security
-            df["is_new_ip"] = 1
-            df["is_new_device"] = 1
-            df["is_new_merchant"] = 1
-            df["is_new_category"] = 1
+            df["amount_vs_category_avg"] = 0.0
+            df["log_amount_vs_cat"] = 0.0
 
-        df = df.fillna(0)
+        df["is_unusual_hour_for_category"] = (
+            norm_cat.isin(PHYSICAL_CATEGORIES) & df["is_late_night"].astype(bool)
+        ).astype(int)
+        df["is_risky_merchant"] = norm_cat.isin(RISKY_CATEGORIES).astype(int)
+
+        # ── Chronological behavioral context per user ──────────────
+        if "user_id" in ref.columns:
+            ref_work = ref.copy()
+            ref_work["_norm_cat"] = norm_cat
+            ref_work["_ts"] = timestamps
+            ref_work["_orig_idx"] = np.arange(len(ref_work))
+
+            # Sort strictly by (user_id, timestamp, original order) for causal cumcounts
+            ref_sorted = ref_work.sort_values(["user_id", "_ts", "_orig_idx"], kind="mergesort")
+            prior_tx_count = ref_sorted.groupby("user_id").cumcount()
+            ref_sorted["_has_history"] = (prior_tx_count > 0).astype(int)
+            ref_sorted["_history_log"] = np.log1p(prior_tx_count)
+
+            if "ip_address" in ref_sorted.columns:
+                ip_clean = ref_sorted["ip_address"].fillna("unknown").astype(str).str.strip().str.lower()
+                cum_ip = ref_sorted.assign(_ip=ip_clean).groupby(["user_id", "_ip"]).cumcount()
+                ref_sorted["_is_new_ip"] = ((cum_ip == 0) & (prior_tx_count > 0)).astype(int)
+            else:
+                ref_sorted["_is_new_ip"] = 0
+
+            if "device_type" in ref_sorted.columns and "os_type" in ref_sorted.columns:
+                sig = (
+                    ref_sorted["device_type"].fillna("unknown").astype(str).str.strip().str.lower()
+                    + "_"
+                    + ref_sorted["os_type"].fillna("unknown").astype(str).str.strip().str.lower()
+                )
+                cum_dev = ref_sorted.assign(_sig=sig).groupby(["user_id", "_sig"]).cumcount()
+                ref_sorted["_is_new_device"] = ((cum_dev == 0) & (prior_tx_count > 0)).astype(int)
+            else:
+                ref_sorted["_is_new_device"] = 0
+
+            if "merchant_id" in ref_sorted.columns:
+                merch_clean = ref_sorted["merchant_id"].fillna("unknown").astype(str).str.strip().str.lower()
+                cum_merch = ref_sorted.assign(_m=merch_clean).groupby(["user_id", "_m"]).cumcount()
+                ref_sorted["_is_new_merchant"] = ((cum_merch == 0) & (prior_tx_count > 0)).astype(int)
+            else:
+                ref_sorted["_is_new_merchant"] = 0
+
+            cum_cat = ref_sorted.groupby(["user_id", "_norm_cat"]).cumcount()
+            ref_sorted["_is_new_category"] = ((cum_cat == 0) & (prior_tx_count > 0)).astype(int)
+
+            # Realign back to original DataFrame row order
+            restored = ref_sorted.sort_values("_orig_idx", kind="mergesort")
+            df["has_history"] = restored["_has_history"].to_numpy()
+            df["user_tx_count_log"] = restored["_history_log"].to_numpy()
+            df["is_new_ip"] = restored["_is_new_ip"].to_numpy()
+            df["is_new_device"] = restored["_is_new_device"].to_numpy()
+            df["is_new_merchant"] = restored["_is_new_merchant"].to_numpy()
+            df["is_new_category"] = restored["_is_new_category"].to_numpy()
+        else:
+            # Cold-start without user_id: neutral flags instead of falsely flagging everything as compromised
+            df["has_history"] = 0
+            df["user_tx_count_log"] = 0.0
+            df["is_new_ip"] = 0
+            df["is_new_device"] = 0
+            df["is_new_merchant"] = 0
+            df["is_new_category"] = 0
+
+        df = df.replace([np.inf, -np.inf], 0.0).fillna(0.0)
         return df
 
-def main():
-    datasets_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "datasets"))
-    preprocessed_file = os.path.join(datasets_dir, "upi_transactions_preprocessed.csv")
-    raw_file = os.path.join(datasets_dir, "upi_transactions.csv")
-    
-    if not os.path.exists(preprocessed_file) or not os.path.exists(raw_file):
-        print("Run preprocessing first!")
-        return
-        
-    print("Feature engineering...")
-    df_preprocessed = pd.read_csv(preprocessed_file)
-    df_raw = pd.read_csv(raw_file)
-    
-    fe = FeatureEngineer()
-    df_enriched = fe.transform(df_preprocessed, raw_df=df_raw)
-    
-    output_file = os.path.join(datasets_dir, "upi_transactions_features.csv")
-    df_enriched.to_csv(output_file, index=False)
-    print(f"Features saved to {output_file}")
-    
+
 if __name__ == "__main__":
-    main()
+    print("FeatureEngineer runs inside train.py / predict.py with chronological causal state.")

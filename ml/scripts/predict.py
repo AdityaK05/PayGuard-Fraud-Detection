@@ -1,21 +1,35 @@
 """
-PayGuard ML – Real-Time Prediction Module
+PayGuard ML – Real-Time & Batch Prediction Module (v3.0.0)
+===========================================================
+Uses:
+  - Chronological causal feature engineering
+  - Continuous-feature IsolationForest anomaly detection
+  - Regularized XGBoost + Platt-calibrated log-odds
+  - Smooth, strictly monotonic risk calibration (0–100, no cliffs or 99% pile-up)
+  - Vectorized native TreeSHAP explanations for EVERY transaction
 """
 
-import os
+import json
 import math
-import joblib
-import pandas as pd
-from typing import Optional
-from dataclasses import dataclass
+import os
 import sys
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import joblib
+import numpy as np
+import pandas as pd
+from scipy.special import expit
 
 sys.path.insert(0, os.path.dirname(__file__))
-from preprocessing import DataPreprocessor
+from explain import format_shap_batch
 from feature_engineering import FeatureEngineer
+from preprocessing import DataPreprocessor
 
 MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
 DEFAULT_BLOCK_THRESHOLD = 50
+REVIEW_THRESHOLD = 25
+
 
 @dataclass
 class PredictionResult:
@@ -28,100 +42,131 @@ class PredictionResult:
     prediction: str
     confidence: float
     model_version: str
-    feature_contributions: Optional[dict] = None
+    feature_contributions: Optional[dict[str, Any]] = None
+
 
 class FraudPredictor:
-    def __init__(self, preprocessor, feature_engineer, iso_model, xgb_model, feature_columns, model_version="2.1.0", block_threshold=DEFAULT_BLOCK_THRESHOLD):
+    def __init__(
+        self,
+        preprocessor: DataPreprocessor,
+        feature_engineer: FeatureEngineer,
+        iso_model: Any,
+        xgb_model: Any,
+        feature_columns: list[str],
+        metadata: Optional[dict[str, Any]] = None,
+        model_version: str = "3.0.0",
+        block_threshold: int = DEFAULT_BLOCK_THRESHOLD,
+    ):
         self.preprocessor = preprocessor
         self.feature_engineer = feature_engineer
         self.iso_model = iso_model
         self.xgb_model = xgb_model
         self.feature_columns = feature_columns
-        self.model_version = model_version
-        self.block_threshold = block_threshold
+        self.metadata = metadata or {}
+        self.model_version = self.metadata.get("model_version", model_version)
+        self.block_threshold = int(block_threshold)
+
+        self.iso_features = self.metadata.get(
+            "iso_features",
+            [c for c in self.feature_columns if c != "anomaly_score"],
+        )
+        self.iso_p01 = float(self.metadata.get("iso_p01", -0.08))
+        self.iso_p95 = float(self.metadata.get("iso_p95", 0.12))
+        self.platt_a = float(self.metadata.get("platt_a", 1.0))
+        self.platt_b = float(
+            self.metadata.get(
+                "platt_b",
+                -math.log(max(float(self.metadata.get("scale_pos_weight", 1.0)), 1.0)),
+            )
+        )
+        self.risk_alpha = float(self.metadata.get("risk_alpha", 0.40))
+        self.risk_beta = float(self.metadata.get("risk_beta", 1.25))
+        self.risk_gamma = float(self.metadata.get("risk_gamma", 1.05))
+        self.risk_delta = float(self.metadata.get("risk_delta", -0.35))
 
     @classmethod
-    def load(cls, models_dir: Optional[str] = None) -> "FraudPredictor":
+    def load(
+        cls,
+        models_dir: Optional[str] = None,
+        block_threshold: int = DEFAULT_BLOCK_THRESHOLD,
+    ) -> "FraudPredictor":
         load_dir = models_dir or MODELS_DIR
         preprocessor = DataPreprocessor.load(load_dir)
         feature_engineer = FeatureEngineer()
         iso_model = joblib.load(os.path.join(load_dir, "IsolationForest.pkl"))
         xgb_model = joblib.load(os.path.join(load_dir, "XGBoost.pkl"))
         feature_columns = joblib.load(os.path.join(load_dir, "feature_columns.pkl"))
-        
-        return cls(preprocessor, feature_engineer, iso_model, xgb_model, feature_columns)
+
+        meta_path = os.path.join(load_dir, "model_metadata.json")
+        metadata = {}
+        if os.path.exists(meta_path):
+            with open(meta_path) as f:
+                metadata = json.load(f)
+
+        return cls(
+            preprocessor=preprocessor,
+            feature_engineer=feature_engineer,
+            iso_model=iso_model,
+            xgb_model=xgb_model,
+            feature_columns=feature_columns,
+            metadata=metadata,
+            block_threshold=block_threshold,
+        )
 
     def _compute_result(
         self,
         transaction: dict,
         anomaly_score: float,
         is_anomaly: bool,
-        fraud_probability: float,
-        confidence: float,
+        raw_margin: float,
         cat_ratio: float,
         is_late: int,
+        shap_dict: Optional[dict[str, Any]],
     ) -> PredictionResult:
-        tx_id = transaction.get("transaction_id", "UNKNOWN")
+        tx_id = str(transaction.get("transaction_id", "UNKNOWN"))
 
-        # Multi-factor calibrated continuous risk score (0 - 100)
-        # 1. Base probability mapping
-        if fraud_probability < 0.20:
-            # Safe zone: maps base from 2% to 14%
-            base_risk = 2.0 + (fraud_probability / 0.20) * 12.0
-        elif fraud_probability < 0.50:
-            # Review zone: maps base from 25% to 48%
-            base_risk = 25.0 + ((fraud_probability - 0.20) / 0.30) * 23.0
+        # 1. Platt-calibrated true fraud probability and log-odds
+        z_cal = float(np.clip(self.platt_a * raw_margin + self.platt_b, -20.0, 20.0))
+        fraud_probability = float(expit(z_cal))
+        confidence = float(max(fraud_probability, 1.0 - fraud_probability))
+
+        # 2. Smooth continuous IsolationForest anomaly severity in [0, 1]
+        denom = max(self.iso_p95 - self.iso_p01, 1e-6)
+        raw_anom = (self.iso_p95 - anomaly_score) / denom
+        if raw_anom <= 0.0:
+            s_anom = 0.0
+        elif raw_anom <= 1.0:
+            s_anom = raw_anom * 0.85
         else:
-            # Fraud zone: maps base from 58% to 92%
-            base_risk = 58.0 + ((fraud_probability - 0.50) / 0.50) * 34.0
+            # Smooth asymptotic approach to 1.0 for extreme outliers
+            s_anom = 0.85 + 0.15 * math.tanh(raw_anom - 1.0)
 
-        # 2. Continuous anomaly factor from Isolation Forest
-        if anomaly_score < 0:
-            anom_factor = min(20.0, abs(anomaly_score) * 150.0)
-        else:
-            # Routine typical transactions receive small healthy risk relief
-            anom_factor = -min(2.5, anomaly_score * 15.0)
+        # 3. Smooth bounded contextual signals in [0, 1] (zero cliff jumps)
+        amt = max(10.0, float(transaction.get("amount", 500) or 500))
+        s_amt = min(1.0, max(0.0, (math.log10(amt) - 2.0) / 3.5))
+        s_cat = min(1.0, max(0.0, math.log2(max(1.0, cat_ratio)) / 4.0))
 
-        # 3. Transaction magnitude & category ratio nuance
-        amt = float(transaction.get("amount", 500) or 500)
-        amt_factor = min(6.0, max(0.0, (math.log10(max(10.0, amt)) - 1.5) * 2.0))
-        cat_factor = min(5.0, max(0.0, (cat_ratio - 1.0) * 1.5))
-
-        # 4. Temporal factor (late night 23:00 - 04:00)
-        hour_factor = 4.0 if is_late else 0.0
-
-        # 5. Geolocation / untrusted IP factor
         city_str = str(transaction.get("location_city", "")).lower()
-        is_foreign = (
-            "dubai" in city_str
-            or "foreign" in city_str
-            or "unknown" in city_str
-            or "russia" in city_str
-            or "moscow" in city_str
+        is_foreign = any(tok in city_str for tok in ("dubai", "foreign", "international", "geneva", "moscow", "russia"))
+        geo_val = 1.0 if is_foreign else 0.0
+
+        s_ctx = 0.35 * s_amt + 0.35 * s_cat + 0.15 * float(is_late) + 0.15 * geo_val
+
+        # 4. Strictly monotonic, cliff-free log-odds fusion -> smooth 2..99 score
+        z_final = (
+            self.risk_alpha * z_cal
+            + self.risk_beta * (s_anom - 0.25)
+            + self.risk_gamma * (s_ctx - 0.25)
+            + self.risk_delta
         )
-        geo_factor = 6.0 if is_foreign else 0.0
+        score_float = 2.0 + 97.0 * float(expit(z_final))
+        risk_score = int(round(min(99.0, max(2.0, score_float))))
 
-        # Combined composite risk
-        composite = base_risk + anom_factor + amt_factor + cat_factor + hour_factor + geo_factor
-
-        # Strict tier bounds to avoid false classifications
-        if fraud_probability < 0.05:
-            # Definitely safe tier (2% - 22% realistic continuous variation)
-            risk_score = int(round(min(22.0, max(2.0, composite))))
-        elif fraud_probability < 0.25:
-            # Low-to-moderate tier (8% - 38%)
-            risk_score = int(round(min(38.0, max(8.0, composite))))
-        elif fraud_probability < 0.50:
-            # Borderline / review tier (25% - 49%)
-            risk_score = int(round(min(49.0, max(25.0, composite))))
-        else:
-            # Blocked / fraud tier (55% - 99% realistic continuous variation)
-            risk_score = int(round(min(99.0, max(55.0, composite))))
-
-        if risk_score >= self.block_threshold or fraud_probability >= 0.50:
+        # Unified threshold-driven decision (matches RiskScore.threshold_applied)
+        if risk_score >= self.block_threshold:
             risk_level = "fraud"
             prediction = "blocked"
-        elif risk_score >= 25 or fraud_probability >= 0.25:
+        elif risk_score >= REVIEW_THRESHOLD:
             risk_level = "medium"
             prediction = "review"
         else:
@@ -132,18 +177,20 @@ class FraudPredictor:
             transaction_id=tx_id,
             anomaly_score=float(anomaly_score),
             is_anomaly=bool(is_anomaly),
-            fraud_probability=float(fraud_probability),
+            fraud_probability=round(fraud_probability, 6),
             risk_score=risk_score,
             risk_level=risk_level,
             prediction=prediction,
-            confidence=float(confidence),
+            confidence=round(confidence, 6),
             model_version=self.model_version,
+            feature_contributions=shap_dict,
         )
 
     def predict_batch(
         self,
         transactions: list[dict],
         history: Optional[list[dict]] = None,
+        compute_shap: bool = True,
     ) -> list[PredictionResult]:
         if not transactions:
             return []
@@ -161,52 +208,53 @@ class FraudPredictor:
         df_features_all = self.feature_engineer.transform(df_processed_all, raw_df=df_raw)
 
         df_slice = df_features_all.iloc[hist_len:]
-        df_features = df_slice.copy()
+        X_base = df_slice.reindex(columns=[c for c in self.feature_columns if c != "anomaly_score"], fill_value=0.0)
 
-        drop_cols = [
-            c for c in ["is_fraud", "transaction_id", "user_id", "upi_id", "timestamp", "ip_address", "merchant_id"]
-            if c in df_features.columns
-        ]
-        if drop_cols:
-            df_features = df_features.drop(columns=drop_cols)
+        X_iso = X_base.reindex(columns=self.iso_features, fill_value=0.0)
+        anomaly_scores = self.iso_model.decision_function(X_iso)
+        is_anomalies = self.iso_model.predict(X_iso) == -1
 
-        feature_cols_no_anomaly = [c for c in self.feature_columns if c != "anomaly_score"]
-        X = df_features.reindex(columns=feature_cols_no_anomaly, fill_value=0)
-
-        anomaly_scores = self.iso_model.decision_function(X)
-        is_anomalies = self.iso_model.predict(X) == -1
-
-        X_enriched = X.copy()
+        X_enriched = X_base.copy()
         X_enriched["anomaly_score"] = anomaly_scores
-        X_enriched = X_enriched.reindex(columns=self.feature_columns, fill_value=0)
+        X_enriched = X_enriched.reindex(columns=self.feature_columns, fill_value=0.0)
 
-        probas = self.xgb_model.predict_proba(X_enriched)
+        raw_margins = self.xgb_model.predict(X_enriched, output_margin=True)
 
-        if "amount_vs_category_avg" in df_slice.columns:
-            cat_ratios = df_slice["amount_vs_category_avg"].to_numpy()
+        if compute_shap:
+            shap_list = format_shap_batch(self.xgb_model, X_enriched, top_n=8)
         else:
-            cat_ratios = [1.0] * len(transactions)
+            shap_list = [None] * len(transactions)
 
-        if "is_late_night" in df_slice.columns:
-            is_lates = df_slice["is_late_night"].to_numpy()
-        else:
-            is_lates = [0] * len(transactions)
+        cat_ratios = (
+            df_slice["amount_vs_category_avg"].to_numpy(dtype=float)
+            if "amount_vs_category_avg" in df_slice.columns
+            else np.ones(len(transactions))
+        )
+        is_lates = (
+            df_slice["is_late_night"].to_numpy(dtype=int)
+            if "is_late_night" in df_slice.columns
+            else np.zeros(len(transactions), dtype=int)
+        )
 
         results: list[PredictionResult] = []
         for i, tx in enumerate(transactions):
-            prob_row = probas[i]
             results.append(
                 self._compute_result(
                     transaction=tx,
                     anomaly_score=float(anomaly_scores[i]),
                     is_anomaly=bool(is_anomalies[i]),
-                    fraud_probability=float(prob_row[1]),
-                    confidence=float(max(prob_row)),
+                    raw_margin=float(raw_margins[i]),
                     cat_ratio=float(cat_ratios[i]),
                     is_late=int(is_lates[i]),
+                    shap_dict=shap_list[i],
                 )
             )
         return results
 
-    def predict(self, transaction: dict, history: Optional[list[dict]] = None) -> PredictionResult:
-        return self.predict_batch([transaction], history=history)[0]
+    def predict(
+        self,
+        transaction: dict,
+        history: Optional[list[dict]] = None,
+        compute_shap: bool = True,
+    ) -> PredictionResult:
+        return self.predict_batch([transaction], history=history, compute_shap=compute_shap)[0]

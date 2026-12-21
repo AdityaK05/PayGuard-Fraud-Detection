@@ -2,29 +2,29 @@
 PayGuard Backend – Transaction Schemas
 ========================================
 Pydantic models for transaction creation, prediction results,
-and dashboard data.
+review decisions, and dashboard data.
 """
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 
 class TransactionCreate(BaseModel):
     """Payload for submitting a new transaction for fraud analysis."""
-    payment_type: str = Field(default="p2m", examples=["p2p", "p2m", "bill_payment"])
-    amount: float = Field(..., gt=0, le=10000000, examples=[2500.0])
-    merchant_category: str = Field(default="general", examples=["electronics", "grocery"])
-    merchant_id: str = Field(default="MERCH_GENERIC", examples=["MER1234"])
-    location_city: str = Field(default="Mumbai", examples=["Mumbai"])
-    location_lat: float = Field(default=19.076, examples=[19.076])
-    location_lng: float = Field(default=72.877, examples=[72.877])
-    device_type: str = Field(default="android", examples=["android", "ios"])
-    ip_address: str = Field(default="192.168.1.10", examples=["103.1.2.3"])
-    os_type: str = Field(default="android_14", examples=["android_14"])
-    bank_name: str = Field(default="HDFC", examples=["HDFC"])
-    timestamp: Optional[str] = None
+    payment_type: str = Field(default="p2m", max_length=50, examples=["p2p", "p2m", "bill_payment"])
+    amount: float = Field(..., gt=0, le=10000000, allow_inf_nan=False, examples=[2500.0])
+    merchant_category: str = Field(default="general", max_length=100, examples=["electronics", "grocery"])
+    merchant_id: str = Field(default="MERCH_GENERIC", max_length=100, examples=["MER1234"])
+    location_city: str = Field(default="Mumbai", max_length=100, examples=["Mumbai"])
+    location_lat: float = Field(default=19.076, ge=-90, le=90, allow_inf_nan=False, examples=[19.076])
+    location_lng: float = Field(default=72.877, ge=-180, le=180, allow_inf_nan=False, examples=[72.877])
+    device_type: str = Field(default="android", max_length=50, examples=["android", "ios"])
+    ip_address: str = Field(default="192.168.1.10", max_length=50, examples=["103.1.2.3"])
+    os_type: str = Field(default="android_14", max_length=50, examples=["android_14"])
+    bank_name: str = Field(default="HDFC", max_length=100, examples=["HDFC"])
+    timestamp: Optional[str] = Field(default=None, max_length=64)
 
 
 class BatchTransactionCreate(BaseModel):
@@ -37,6 +37,21 @@ class BatchTransactionCreate(BaseModel):
     )
 
 
+class ReviewDecisionRequest(BaseModel):
+    """Payload for approving or blocking a transaction during manual review."""
+    decision: Literal["approve", "block"]
+    comment: Optional[str] = Field(default=None, max_length=500)
+
+
+class ReviewDecisionResponse(BaseModel):
+    """Response payload after submitting a review decision."""
+    transaction_id: str
+    status: str
+    decision: str
+    feedback_recorded: bool
+    comment: Optional[str] = None
+
+
 class PredictionResultResponse(BaseModel):
     """Response payload for a fraud prediction."""
     transaction_id: str
@@ -45,10 +60,11 @@ class PredictionResultResponse(BaseModel):
     fraud_probability: float
     risk_score: int
     risk_level: str
-    prediction: str  # approved | blocked
+    prediction: str  # approved | review | blocked
     confidence: float
     model_version: str
-    shap_explanation: Optional[dict[str, Any]] = None
+    shap_explanation: Optional[dict[str, float]] = None
+    shap_summary: Optional[str] = None
     timestamp: datetime
 
 
@@ -61,6 +77,7 @@ class BatchPredictionSummary(BaseModel):
     avg_risk_score: float
     max_risk_score: int
     fraud_rate: float
+    flagged_rate: float = 0.0
 
 
 class BatchPredictionResponse(BaseModel):
@@ -83,7 +100,8 @@ class TransactionResponse(BaseModel):
     timestamp: datetime
     risk_score: Optional[int] = None
     risk_level: Optional[str] = None
-    shap_explanation: Optional[dict[str, Any]] = None
+    shap_explanation: Optional[dict[str, float]] = None
+    shap_summary: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

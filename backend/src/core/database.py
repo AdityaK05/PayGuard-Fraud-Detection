@@ -73,26 +73,14 @@ async def init_db() -> None:
         ]
         
         if "postgresql" in settings.DATABASE_URL or "postgres" in settings.DATABASE_URL:
-            # PostgreSQL supports ADD COLUMN IF NOT EXISTS
+            # PostgreSQL supports ADD COLUMN IF NOT EXISTS (safe additive migrations only)
             for col in columns_to_add:
                 try:
                     await conn.execute(text(f"ALTER TABLE transactions ADD COLUMN IF NOT EXISTS {col}"))
                 except Exception:
                     pass
-                    
-            # Drop old obsolete columns that cause IntegrityError (violating NOT NULL constraint)
-            old_columns = [
-                '"type"', '"nameOrig"', '"nameDest"', '"oldbalanceOrg"', 
-                '"newbalanceOrig"', '"oldbalanceDest"', '"newbalanceDest"', 
-                '"isFraud"', '"isFlaggedFraud"'
-            ]
-            for col in old_columns:
-                try:
-                    await conn.execute(text(f"ALTER TABLE transactions DROP COLUMN IF EXISTS {col} CASCADE"))
-                except Exception:
-                    pass
         else:
-            # SQLite workaround
+            # SQLite workaround (safe additive migrations only)
             for col in columns_to_add:
                 try:
                     await conn.execute(text(f"ALTER TABLE transactions ADD COLUMN {col}"))

@@ -1,17 +1,11 @@
 """
-PayGuard – Synthetic UPI Transaction Dataset Generator
-=======================================================
-Generates a realistic synthetic dataset of UPI transactions with injected
-fraud patterns for training the hybrid fraud detection pipeline.
+PayGuard – Synthetic UPI Transaction Dataset Generator (v3.0.0)
+================================================================
+Generates a realistic, chronologically ordered synthetic dataset of UPI
+transactions with minimal brittle shortcuts so models generalize smoothly
+instead of memorizing artificial artifacts.
 
-Fraud patterns modeled:
-  - High-value transactions at unusual hours (late night)
-  - Rapid transaction bursts (velocity attacks)
-  - Geographic anomalies (location mismatches)
-  - Device / OS switching between consecutive transactions
-  - Unusual merchant categories for the user profile
-
-Output: ml/datasets/upi_transactions.csv (~10,000 rows, ~5% fraud rate)
+Output: ml/datasets/upi_transactions.csv (20,000 rows, ~5% fraud rate, 90 days)
 """
 
 import os
@@ -21,12 +15,11 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 SEED = 42
-NUM_TRANSACTIONS = 15_000
+NUM_TRANSACTIONS = 20_000
 FRAUD_RATE = 0.05
+NUM_USERS = 500
+NUM_DAYS = 90
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "datasets")
 OUTPUT_FILE = os.path.join(OUTPUT_DIR, "upi_transactions.csv")
 
@@ -36,14 +29,21 @@ MERCHANT_CATEGORIES = [
     "jewellery", "real_estate", "insurance", "gaming", "charity", "crypto", "betting",
 ]
 
+# Weighted slightly higher for common fraud vectors while keeping ALL 17 categories represented
+FRAUD_CATEGORY_WEIGHTS = [
+    0.05, 0.11, 0.04, 0.08, 0.02,
+    0.05, 0.03, 0.02, 0.02, 0.05,
+    0.10, 0.08, 0.02, 0.08, 0.03, 0.12, 0.10,
+]
+
 # (Mean, Max) for normal legitimate transactions
 CATEGORY_LIMITS = {
-    "grocery": (1500, 10000),
-    "food_delivery": (500, 3000),
-    "entertainment": (1000, 5000),
+    "grocery": (1500, 12000),
+    "food_delivery": (500, 3500),
+    "entertainment": (1000, 6000),
     "utilities": (2000, 15000),
     "fuel": (2000, 10000),
-    "fashion": (3000, 20000),
+    "fashion": (3000, 22000),
     "electronics": (15000, 100000),
     "travel": (10000, 80000),
     "healthcare": (5000, 50000),
@@ -51,23 +51,19 @@ CATEGORY_LIMITS = {
     "jewellery": (30000, 300000),
     "real_estate": (50000, 500000),
     "insurance": (10000, 50000),
-    "gaming": (1000, 10000),
+    "gaming": (1000, 12000),
     "charity": (1000, 10000),
-    "crypto": (50000, 500000),
-    "betting": (5000, 50000),
+    "crypto": (40000, 400000),
+    "betting": (5000, 45000),
 }
 
 PAYMENT_TYPES = ["p2p", "p2m", "bill_payment", "recharge", "subscription"]
-
 DEVICE_TYPES = ["android", "ios", "web", "feature_phone"]
-
 OS_TYPES = ["android_13", "android_14", "ios_17", "ios_18", "windows", "linux"]
-
 BANK_NAMES = [
     "SBI", "HDFC", "ICICI", "Axis", "Kotak", "PNB",
     "BOB", "Canara", "IndusInd", "Yes_Bank", "Federal", "IDBI",
 ]
-
 CITIES = [
     ("Mumbai", 19.076, 72.877),
     ("Delhi", 28.644, 77.216),
@@ -81,90 +77,108 @@ CITIES = [
     ("Lucknow", 26.846, 80.946),
 ]
 
-np.random.seed(SEED)
-random.seed(SEED)
-
 
 def _generate_upi_id(user_idx: int) -> str:
-    """Generate a realistic UPI ID."""
     prefixes = ["user", "pay", "txn", "upi"]
     banks = ["oksbi", "okaxis", "okicici", "okhdfcbank", "ybl", "paytm", "apl"]
-    prefix = random.choice(prefixes)
-    bank = random.choice(banks)
-    return f"{prefix}{user_idx:04d}@{bank}"
+    return f"{random.choice(prefixes)}{user_idx:04d}@{random.choice(banks)}"
 
 
-def _generate_merchant_id() -> str:
-    """Generate a merchant identifier."""
-    return f"MER{random.randint(1000, 9999)}"
+def _generate_ip(rng: random.Random | None = None) -> str:
+    r = rng or random
+    first_octet = r.choice([103, 106, 117, 122, 157, 182, 203])
+    return f"{first_octet}.{r.randint(0, 255)}.{r.randint(0, 255)}.{r.randint(1, 254)}"
 
 
-def _generate_ip() -> str:
-    """Generate a plausible Indian IP address."""
-    first_octet = random.choice([103, 106, 117, 122, 157, 182, 203])
-    return f"{first_octet}.{random.randint(0,255)}.{random.randint(0,255)}.{random.randint(1,254)}"
+def _build_user_profiles(num_users: int) -> dict[int, dict]:
+    profiles: dict[int, dict] = {}
+    for uid in range(1, num_users + 1):
+        rng = random.Random(10_000 + uid)
+        home_city, home_lat, home_lng = rng.choice(CITIES)
+        # Assign realistic mix of mobile, web, and occasional linux/feature_phone users
+        device = rng.choices(DEVICE_TYPES, weights=[0.46, 0.34, 0.16, 0.04])[0]
+        if device == "android":
+            os_type = rng.choice(["android_13", "android_14"])
+        elif device == "ios":
+            os_type = rng.choice(["ios_17", "ios_18"])
+        elif device == "web":
+            os_type = rng.choices(["windows", "linux", "ios_17", "android_14"], weights=[0.55, 0.25, 0.10, 0.10])[0]
+        else:
+            os_type = rng.choice(["android_13", "linux"])
+
+        fav_merchants = [f"MER{uid:03d}_{m:02d}" for m in range(rng.randint(8, 14))]
+        fav_categories = rng.sample(MERCHANT_CATEGORIES, k=rng.randint(4, 7))
+        profiles[uid] = {
+            "home_city": home_city,
+            "home_lat": home_lat,
+            "home_lng": home_lng,
+            "ip": _generate_ip(rng),
+            "device": device,
+            "os": os_type,
+            "bank": rng.choice(BANK_NAMES),
+            "upi_id": f"user{uid:04d}@{rng.choice(['oksbi', 'okaxis', 'okicici', 'okhdfcbank', 'ybl'])}",
+            "fav_merchants": fav_merchants,
+            "fav_categories": fav_categories,
+        }
+    return profiles
 
 
 def _generate_legitimate_transaction(
     tx_id: int,
     user_idx: int,
-    base_time: datetime,
+    profile: dict,
+    timestamp: datetime,
 ) -> dict:
-    """Create a single legitimate transaction with realistic distributions."""
-    city_name, lat, lng = random.choice(CITIES)
-    
-    category = random.choice(MERCHANT_CATEGORIES)
-    mean_val, max_val = CATEGORY_LIMITS.get(category, (2000, 20000))
-    
-    # Realistic Indian UPI amount distribution:
-    # ~25% everyday small payments (Rs. 5 - Rs. 500: chai, snacks, auto, recharge, micro P2P)
-    # ~75% category-scaled lognormal payments
+    # 75% favorite category, 25% exploring another category
+    if random.random() < 0.75:
+        category = random.choice(profile["fav_categories"])
+    else:
+        category = random.choice(MERCHANT_CATEGORIES)
+
+    mean_val, max_val = CATEGORY_LIMITS[category]
+
+    # ~25% realistic everyday small Indian UPI payments (Rs 5 - Rs 500)
     if random.random() < 0.25 and category not in ("real_estate", "jewellery", "crypto"):
         amount = round(random.uniform(5.0, 500.0), 2)
     else:
         mu = np.log(mean_val) - 0.5
-        amount = round(np.random.lognormal(mean=mu, sigma=1.0), 2)
-        amount = max(10.0, min(amount, float(max_val)))
+        amount = round(float(np.random.lognormal(mean=mu, sigma=0.95)), 2)
+        # Allow occasional higher-than-usual legitimate purchases (up to 1.8x max)
+        cap = float(max_val) * (1.8 if random.random() < 0.04 else 1.0)
+        amount = max(10.0, min(amount, cap))
 
-    # Legitimate transactions happen at all hours, peaking during the day
-    if random.random() < 0.20:
-        hour = random.randint(0, 23)
+    # Realistic IP/device/location variation so normal users aren't pinned to constants
+    ip_val = profile["ip"] if random.random() < 0.78 else _generate_ip()
+    if random.random() < 0.80:
+        device_val, os_val = profile["device"], profile["os"]
     else:
-        hour = int(np.random.normal(loc=14, scale=4))
-        hour = max(0, min(hour, 23))
+        device_val = random.choices(DEVICE_TYPES, weights=[0.42, 0.30, 0.22, 0.06])[0]
+        os_val = random.choice(OS_TYPES)
 
-    timestamp = base_time + timedelta(
-        days=random.randint(0, 89),
-        hours=hour,
-        minutes=random.randint(0, 59),
-        seconds=random.randint(0, 59),
-    )
-
-    # Consistent IP and Device per user, with realistic overlap (15% web/desktop usage)
-    rng = random.Random(user_idx)
-    user_ip = f"{rng.choice([103, 106, 117, 122, 157, 182, 203])}.{rng.randint(0,255)}.{rng.randint(0,255)}.{rng.randint(1,254)}"
-    user_device = rng.choice(["android", "ios", "android", "ios", "web"])
-    user_os = rng.choice(["android_13", "android_14", "ios_17", "ios_18", "windows"])
-
-    device_val = user_device if random.random() < 0.85 else random.choice(DEVICE_TYPES)
-    os_val = user_os if random.random() < 0.85 else random.choice(OS_TYPES)
-    ip_val = user_ip if random.random() < 0.90 else _generate_ip()
-
-    # Realistic metro spread (±0.25 deg) with occasional domestic travel (5%)
-    if random.random() < 0.05:
-        lat_off = np.random.uniform(-3.0, 3.0)
-        lng_off = np.random.uniform(-3.0, 3.0)
+    if random.random() < 0.08:
+        # Domestic travel
+        city_name, lat, lng = random.choice(CITIES)
+        lat_off = np.random.normal(0, 0.15)
+        lng_off = np.random.normal(0, 0.15)
     else:
-        lat_off = np.random.normal(0, 0.12)
-        lng_off = np.random.normal(0, 0.12)
+        city_name = profile["home_city"]
+        lat, lng = profile["home_lat"], profile["home_lng"]
+        lat_off = np.random.normal(0, 0.10)
+        lng_off = np.random.normal(0, 0.10)
+
+    # 72% repeat favorite merchant, 28% new merchant
+    if random.random() < 0.72:
+        merchant_id = random.choice(profile["fav_merchants"])
+    else:
+        merchant_id = f"MER{random.randint(1000, 9999)}"
 
     return {
         "transaction_id": f"TXN{tx_id:06d}",
         "user_id": f"USR{user_idx:04d}",
-        "upi_id": _generate_upi_id(user_idx),
+        "upi_id": profile["upi_id"],
         "amount": amount,
         "merchant_category": category,
-        "merchant_id": _generate_merchant_id(),
+        "merchant_id": merchant_id,
         "location_city": city_name,
         "location_lat": round(lat + lat_off, 6),
         "location_lng": round(lng + lng_off, 6),
@@ -173,7 +187,7 @@ def _generate_legitimate_transaction(
         "device_type": device_val,
         "ip_address": ip_val,
         "os_type": os_val,
-        "bank_name": random.choice(BANK_NAMES),
+        "bank_name": profile["bank"] if random.random() < 0.85 else random.choice(BANK_NAMES),
         "is_fraud": 0,
     }
 
@@ -181,123 +195,129 @@ def _generate_legitimate_transaction(
 def _generate_fraudulent_transaction(
     tx_id: int,
     user_idx: int,
-    base_time: datetime,
+    profile: dict,
+    timestamp: datetime,
 ) -> dict:
-    """
-    Create a fraudulent transaction by injecting anomalous patterns:
-      - Occurs at ANY time of day (to prevent time-overfitting)
-      - Variable high amounts
-      - Device/OS mismatch (simulating account takeover)
-      - Location mismatch (simulating remote fraudster)
-      - High-risk merchants
-    """
-    city_name, lat, lng = random.choice(CITIES)
-    # Realistic fraud location spread (mostly remote, 25% local takeover)
-    if random.random() < 0.25:
-        lat_offset = np.random.normal(0, 0.2)
-        lng_offset = np.random.normal(0, 0.2)
-    else:
-        lat_offset = np.random.uniform(1.0, 5.0) * random.choice([-1, 1])
-        lng_offset = np.random.uniform(1.0, 5.0) * random.choice([-1, 1])
+    category = random.choices(MERCHANT_CATEGORIES, weights=FRAUD_CATEGORY_WEIGHTS)[0]
+    _, max_val = CATEGORY_LIMITS[category]
 
-    # Fraud skews slightly toward late night (40%) but occurs at all hours
-    if random.random() < 0.40:
-        hour = random.choice([23, 0, 1, 2, 3, 4])
-    else:
-        hour = random.randint(0, 23)
-
-    category = random.choice(["jewellery", "real_estate", "gaming", "electronics", "charity", "crypto", "betting", "grocery", "travel"])
-    _, max_val = CATEGORY_LIMITS.get(category, (2000, 20000))
-
-    # Realistic fraud amounts (avoid making small amounts automatically look fraudulent!)
+    # Blended, realistic fraud amount distribution
     roll = random.random()
-    if roll < 0.65:
-        # High-value anomalies exceeding category limits
-        if random.random() < 0.5:
-            amount = round(np.random.uniform(max_val * 2, max_val * 8), 2)
+    if roll < 0.50:
+        # High-value spikes exceeding typical category bounds
+        if random.random() < 0.55:
+            amount = round(float(np.random.uniform(max_val * 1.4, max_val * 6.0)), 2)
         else:
-            amount = round(np.random.lognormal(mean=10.5, sigma=1.1), 2)
+            amount = round(float(np.random.lognormal(mean=10.6, sigma=1.1)), 2)
         amount = min(amount, 5_000_000.0)
-    elif roll < 0.95:
-        # Mid-to-high blended fraud
-        amount = round(np.random.uniform(5_000.0, 80_000.0), 2)
+    elif roll < 0.94:
+        # Mid-tier blended fraud overlapping legitimate spend
+        amount = round(float(np.random.uniform(1_500.0, 65_000.0)), 2)
     else:
-        # Rare micro-probe testing (5% of fraud instead of 30%)
-        amount = round(np.random.uniform(1.0, 50.0), 2)
+        # Rare micro-probe testing (6% of fraud)
+        amount = round(float(np.random.uniform(1.0, 60.0)), 2)
 
-    timestamp = base_time + timedelta(
-        days=random.randint(0, 89),
+    # 35% session hijack / malware / shared NAT reuses the victim's existing IP
+    ip_val = profile["ip"] if random.random() < 0.35 else _generate_ip()
+
+    # 45% of fraud uses the victim's normal device/OS (account compromise / phishing)
+    if random.random() < 0.45:
+        device_val, os_val = profile["device"], profile["os"]
+    else:
+        device_val = random.choices(DEVICE_TYPES, weights=[0.28, 0.22, 0.36, 0.14])[0]
+        os_val = random.choices(OS_TYPES, weights=[0.18, 0.14, 0.12, 0.12, 0.28, 0.16])[0]
+
+    # 30% local / same-city fraud, 70% remote mismatch
+    if random.random() < 0.30:
+        city_name = profile["home_city"]
+        lat_val = profile["home_lat"] + np.random.normal(0, 0.18)
+        lng_val = profile["home_lng"] + np.random.normal(0, 0.18)
+    else:
+        city_name, lat, lng = random.choice(CITIES)
+        lat_val = lat + np.random.uniform(0.8, 4.5) * random.choice([-1, 1])
+        lng_val = lng + np.random.uniform(0.8, 4.5) * random.choice([-1, 1])
+
+    # 25% compromised recurring merchant, 75% unfamiliar merchant
+    if random.random() < 0.25:
+        merchant_id = random.choice(profile["fav_merchants"])
+    else:
+        merchant_id = f"MER{random.randint(1000, 9999)}"
+
+    return {
+        "transaction_id": f"TXN{tx_id:06d}",
+        "user_id": f"USR{user_idx:04d}",
+        "upi_id": profile["upi_id"],
+        "amount": amount,
+        "merchant_category": category,
+        "merchant_id": merchant_id,
+        "location_city": city_name,
+        "location_lat": round(float(lat_val), 6),
+        "location_lng": round(float(lng_val), 6),
+        "timestamp": timestamp,
+        "payment_type": random.choice(PAYMENT_TYPES),
+        "device_type": device_val,
+        "ip_address": ip_val,
+        "os_type": os_val,
+        "bank_name": profile["bank"] if random.random() < 0.70 else random.choice(BANK_NAMES),
+        "is_fraud": 1,
+    }
+
+
+def _sample_timestamp(base_time: datetime, is_fraud: bool) -> datetime:
+    day = random.randint(0, NUM_DAYS - 1)
+    if is_fraud:
+        # Mild late-night skew (32%) without making late night == fraud
+        if random.random() < 0.32:
+            hour = random.choice([23, 0, 1, 2, 3, 4])
+        else:
+            hour = random.randint(0, 23)
+    else:
+        # Realistic daytime peak with 18% late-night legitimate activity
+        if random.random() < 0.18:
+            hour = random.choice([23, 0, 1, 2, 3, 4])
+        else:
+            hour = int(np.clip(np.random.normal(loc=14, scale=4), 5, 22))
+    return base_time + timedelta(
+        days=day,
         hours=hour,
         minutes=random.randint(0, 59),
         seconds=random.randint(0, 59),
     )
 
-    # 50% unusual device/OS, 50% normal mobile to prevent brittle device overfitting
-    device_choices = DEVICE_TYPES[2:] if random.random() < 0.50 else DEVICE_TYPES[:2]
-    os_choices = OS_TYPES[4:] if random.random() < 0.50 else OS_TYPES[:4]
-
-    return {
-        "transaction_id": f"TXN{tx_id:06d}",
-        "user_id": f"USR{user_idx:04d}",
-        "upi_id": _generate_upi_id(user_idx),
-        "amount": amount,
-        "merchant_category": category,
-        "merchant_id": _generate_merchant_id(),
-        "location_city": city_name,
-        "location_lat": round(lat + lat_offset, 6),
-        "location_lng": round(lng + lng_offset, 6),
-        "timestamp": timestamp,
-        "payment_type": random.choice(PAYMENT_TYPES),
-        "device_type": random.choice(device_choices),
-        "ip_address": _generate_ip(),
-        "os_type": random.choice(os_choices),
-        "bank_name": random.choice(BANK_NAMES),
-        "is_fraud": 1,
-    }
-
 
 def generate_dataset() -> pd.DataFrame:
-    """
-    Generate the full synthetic dataset with the target fraud rate.
+    np.random.seed(SEED)
+    random.seed(SEED)
 
-    Returns:
-        pd.DataFrame with NUM_TRANSACTIONS rows.
-    """
     num_fraud = int(NUM_TRANSACTIONS * FRAUD_RATE)
     num_legit = NUM_TRANSACTIONS - num_fraud
-    num_users = 500  # simulate 500 unique users
     base_time = datetime(2026, 4, 1)
+    profiles = _build_user_profiles(NUM_USERS)
 
     records: list[dict] = []
-
-    # --- Legitimate transactions ---
     for i in range(num_legit):
-        user_idx = random.randint(1, num_users)
-        records.append(_generate_legitimate_transaction(i + 1, user_idx, base_time))
+        uid = random.randint(1, NUM_USERS)
+        ts = _sample_timestamp(base_time, is_fraud=False)
+        records.append(_generate_legitimate_transaction(i + 1, uid, profiles[uid], ts))
 
-    # --- Fraudulent transactions ---
     for i in range(num_fraud):
-        user_idx = random.randint(1, num_users)
-        records.append(
-            _generate_fraudulent_transaction(num_legit + i + 1, user_idx, base_time)
-        )
+        uid = random.randint(1, NUM_USERS)
+        ts = _sample_timestamp(base_time, is_fraud=True)
+        records.append(_generate_fraudulent_transaction(num_legit + i + 1, uid, profiles[uid], ts))
 
     df = pd.DataFrame(records)
-    df = df.sample(frac=1, random_state=SEED).reset_index(drop=True)
-
+    # Sort chronologically so downstream splits & cumulative behavioral counts have zero future leakage
+    df = df.sort_values("timestamp").reset_index(drop=True)
     return df
 
 
 def main() -> None:
-    """Generate and save the synthetic dataset."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-
     print("=" * 60)
-    print("PayGuard – Synthetic Dataset Generator")
+    print("PayGuard – Synthetic Dataset Generator (v3.0.0)")
     print("=" * 60)
 
     df = generate_dataset()
-
     df.to_csv(OUTPUT_FILE, index=False)
     print(f"\n> Dataset saved to: {OUTPUT_FILE}")
     print(f"  Total transactions : {len(df):,}")
@@ -306,7 +326,6 @@ def main() -> None:
     print(f"  Fraud rate         : {df['is_fraud'].mean():.2%}")
     print(f"  Unique users       : {df['user_id'].nunique()}")
     print(f"  Date range         : {df['timestamp'].min()} -> {df['timestamp'].max()}")
-    print(f"  Columns            : {list(df.columns)}")
 
 
 if __name__ == "__main__":

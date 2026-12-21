@@ -44,11 +44,13 @@ export default function SentinelShell() {
         <div className="flex items-center gap-2">
           {/* Theme Toggle */}
           <button
+            type="button"
             onClick={toggleTheme}
-            className="w-8 h-8 rounded-lg border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.06] text-zinc-400 hover:text-white flex items-center justify-center transition-all duration-150 cursor-pointer"
-            title="Toggle theme"
+            aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            className="w-8 h-8 rounded-lg border border-pg-border bg-pg-surface-2 hover:bg-pg-surface-3 text-pg-text-muted hover:text-pg-text-bright flex items-center justify-center transition-all duration-150 cursor-pointer"
+            title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
           >
-            {theme === "dark" ? <Sun className="w-3.5 h-3.5 text-[#3b82f6]" strokeWidth={1.75} /> : <Moon className="w-3.5 h-3.5 text-[#3b82f6]" strokeWidth={1.75} />}
+            {theme === "dark" ? <Sun className="w-3.5 h-3.5 text-pg-accent" strokeWidth={1.75} /> : <Moon className="w-3.5 h-3.5 text-pg-accent" strokeWidth={1.75} />}
           </button>
 
           {/* User Status Chip */}

@@ -1,58 +1,93 @@
 import asyncio
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from sqlalchemy import text
+import os
 
-DATABASE_URL = "postgresql+asyncpg://postgres:Amanrai%232005@db.yqrwxplohfobejelrkrm.supabase.co:5432/postgres"
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 
 async def main():
-    engine = create_async_engine(DATABASE_URL)
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError(
+            "DATABASE_URL environment variable is required. "
+            "Never hardcode database credentials in source code."
+        )
+
+    target_email = os.environ.get("TARGET_EMAIL", "").strip().lower()
+    if not target_email:
+        raise RuntimeError("TARGET_EMAIL environment variable is required.")
+
+    raw_prefixes = os.environ.get("TX_PREFIXES", "")
+    tx_prefixes = [p.strip() for p in raw_prefixes.split(",") if p.strip()]
+    if not tx_prefixes:
+        raise RuntimeError(
+            "TX_PREFIXES environment variable is required (comma-separated list)."
+        )
+
+    engine = create_async_engine(database_url)
     async_session = async_sessionmaker(engine)
 
-    tx_prefixes = [
-        "TXNB2C583BD",
-        "TXN39516F9E",
-        "TXNA555689A",
-        "TXN2A3D6CBF",
-        "TXNBAE576AC",
-        "TXN3B52A1C2",
-        "TXN77230414",
-        "TXNB9660794"
-    ]
+    try:
+        async with async_session() as session:
+            result = await session.execute(
+                text("SELECT id FROM users WHERE LOWER(email) = :email"),
+                {"email": target_email},
+            )
+            user_id = result.scalar_one_or_none()
 
-    async with async_session() as session:
-        # Get user ID
-        result = await session.execute(text("SELECT id FROM users WHERE email = 'adityagr8.05@gmail.com'"))
-        user_id = result.scalar_one_or_none()
-        
-        if not user_id:
-            print("User not found!")
-            return
+            if not user_id:
+                print("User not found.")
+                return
 
-        print(f"Found user ID: {user_id}")
+            print(f"Found user ID: {user_id}")
 
-        for prefix in tx_prefixes:
-            # We need to manually delete from child tables first if CASCADE is not configured correctly on Postgres
-            # Find the transaction ID first
-            tx_res = await session.execute(text(f"SELECT id FROM transactions WHERE transaction_id LIKE '{prefix}%' AND user_id = {user_id}"))
-            tx_ids = [row[0] for row in tx_res.fetchall()]
-            
-            for tx_id in tx_ids:
-                print(f"Deleting transaction ID {tx_id} (prefix {prefix})")
-                
-                # Find predictions
-                pred_res = await session.execute(text(f"SELECT id FROM predictions WHERE transaction_id = {tx_id}"))
-                pred_ids = [row[0] for row in pred_res.fetchall()]
-                
-                for pred_id in pred_ids:
-                    await session.execute(text(f"DELETE FROM risk_scores WHERE prediction_id = {pred_id}"))
-                    await session.execute(text(f"DELETE FROM feedback WHERE prediction_id = {pred_id}"))
-                    await session.execute(text(f"DELETE FROM predictions WHERE id = {pred_id}"))
-                
-                await session.execute(text(f"DELETE FROM alerts WHERE transaction_id = {tx_id}"))
-                await session.execute(text(f"DELETE FROM transactions WHERE id = {tx_id}"))
-                
-        await session.commit()
-        print("Done!")
+            for prefix in tx_prefixes:
+                tx_res = await session.execute(
+                    text(
+                        "SELECT id FROM transactions "
+                        "WHERE transaction_id LIKE :pattern AND user_id = :user_id"
+                    ),
+                    {"pattern": f"{prefix}%", "user_id": user_id},
+                )
+                tx_ids = [row[0] for row in tx_res.fetchall()]
+
+                for tx_id in tx_ids:
+                    print(f"Deleting transaction ID {tx_id} (prefix {prefix})")
+
+                    pred_res = await session.execute(
+                        text("SELECT id FROM predictions WHERE transaction_id = :tx_id"),
+                        {"tx_id": tx_id},
+                    )
+                    pred_ids = [row[0] for row in pred_res.fetchall()]
+
+                    for pred_id in pred_ids:
+                        await session.execute(
+                            text("DELETE FROM risk_scores WHERE prediction_id = :pred_id"),
+                            {"pred_id": pred_id},
+                        )
+                        await session.execute(
+                            text("DELETE FROM feedback WHERE prediction_id = :pred_id"),
+                            {"pred_id": pred_id},
+                        )
+                        await session.execute(
+                            text("DELETE FROM predictions WHERE id = :pred_id"),
+                            {"pred_id": pred_id},
+                        )
+
+                    await session.execute(
+                        text("DELETE FROM alerts WHERE transaction_id = :tx_id"),
+                        {"tx_id": tx_id},
+                    )
+                    await session.execute(
+                        text("DELETE FROM transactions WHERE id = :tx_id"),
+                        {"tx_id": tx_id},
+                    )
+
+            await session.commit()
+            print("Done!")
+    finally:
+        await engine.dispose()
+
 
 if __name__ == "__main__":
     asyncio.run(main())

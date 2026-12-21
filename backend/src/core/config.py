@@ -12,13 +12,16 @@ from typing import Optional
 from pydantic_settings import BaseSettings
 
 
+DEFAULT_JWT_SECRET = "payguard-super-secret-key-change-in-production"
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     # ── Application ──────────────────────────────────────────────────
     APP_NAME: str = "PayGuard"
     APP_VERSION: str = "1.0.0"
-    DEBUG: bool = True
+    DEBUG: bool = False
     ENVIRONMENT: str = "development"
 
     # ── Database ─────────────────────────────────────────────────────
@@ -29,7 +32,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # ── JWT Authentication ───────────────────────────────────────────
-    JWT_SECRET_KEY: str = "payguard-super-secret-key-change-in-production"
+    JWT_SECRET_KEY: str = DEFAULT_JWT_SECRET
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -62,3 +65,17 @@ def get_settings() -> Settings:
     Cached settings instance. Called once per application lifecycle.
     """
     return Settings()
+
+
+def validate_production_settings(settings: Optional[Settings] = None) -> None:
+    """
+    Fail startup in production if security-critical settings are unsafe.
+    """
+    cfg = settings or get_settings()
+    if cfg.ENVIRONMENT.lower() == "production":
+        secret = (cfg.JWT_SECRET_KEY or "").strip()
+        if not secret or secret == DEFAULT_JWT_SECRET or len(secret) < 32:
+            raise RuntimeError(
+                "Invalid JWT_SECRET_KEY for production environment. "
+                "Set a strong random secret with at least 32 characters."
+            )

@@ -1,24 +1,27 @@
 """
 PayGuard Backend – Transaction Service
 ========================================
-Core business logic: creates transactions, runs ML predictions,
-stores results, and generates dashboard data.
+Core business logic: creates transactions, runs ML predictions via a unified
+non-blocking batch inference + SHAP pipeline, stores results, supports review
+decisions, and generates dashboard analytics.
 """
 
+import asyncio
 import json
+import math
 import os
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-
-from sqlalchemy import func, insert, select
-from sqlalchemy.orm import selectinload
+from fastapi import HTTPException, status
+from sqlalchemy import func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from src.core.config import get_settings
-from src.core.models import Alert, Log, Prediction, RiskScore, Transaction, User
+from src.core.models import Alert, Feedback, Log, Prediction, RiskScore, Transaction, User
 
 settings = get_settings()
 
@@ -30,26 +33,94 @@ if _ml_scripts_dir not in sys.path:
     sys.path.insert(0, _ml_scripts_dir)
 
 
+def _extract_shap_fields(raw: Any) -> tuple[Optional[dict[str, float]], Optional[str]]:
+    """
+    Normalize stored SHAP data across both nested and legacy flat DB shapes.
+
+    Returns:
+        (sorted_flat_shap_dict_or_None, prediction_explanation_summary_or_None)
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None, None
+
+    summary: Optional[str] = None
+    source: dict[str, Any]
+
+    if "all_shap_values" in raw and isinstance(raw["all_shap_values"], dict):
+        source = raw["all_shap_values"]
+        raw_summary = raw.get("prediction_explanation")
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            summary = raw_summary
+    else:
+        source = raw
+
+    cleaned: dict[str, float] = {}
+    for k, v in source.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if math.isfinite(fv):
+                cleaned[str(k)] = fv
+
+    if not cleaned:
+        return None, summary
+
+    sorted_cleaned = dict(sorted(cleaned.items(), key=lambda item: abs(item[1]), reverse=True))
+    return sorted_cleaned, summary
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQL LIKE wildcard characters in user search strings."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_utc(ts: datetime) -> datetime:
+    """Convert naive or aware datetime to UTC-aware datetime."""
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _demo_fallback_results(tx_ids: list[str]) -> list[Any]:
+    """Generate non-production demo predictions when ML models are unavailable."""
+    import random
+
+    class _Result:
+        pass
+
+    results = []
+    for tx_id in tx_ids:
+        r = _Result()
+        r.transaction_id = tx_id
+        r.anomaly_score = round(random.uniform(-0.5, 0.5), 4)
+        r.is_anomaly = random.random() < 0.1
+        r.fraud_probability = round(random.uniform(0, 0.3), 4)
+        r.risk_score = random.randint(5, 35)
+        r.risk_level = "safe"
+        r.prediction = "approved"
+        r.confidence = round(random.uniform(0.7, 0.99), 4)
+        r.model_version = "demo"
+        r.feature_contributions = None
+        results.append(r)
+    return results
+
+
 class TransactionService:
-    """Handles transaction processing and ML prediction orchestration."""
+    """Handles transaction processing, ML prediction orchestration, and analytics."""
 
     _predictor = None  # Singleton predictor instance
-    _explainer = None  # Singleton SHAP explainer
 
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
     @classmethod
     def _get_predictor(cls):
-        """Lazy-load the ML predictor (singleton)."""
+        """Lazy-load the ML predictor (singleton) with configured block threshold."""
         if cls._predictor is None:
             try:
-                # Import ML classes into the current namespace
                 from preprocessing import DataPreprocessor  # type: ignore
                 from feature_engineering import FeatureEngineer  # type: ignore
 
-                # CRITICAL FIX: Patch __main__ so joblib can deserialize
-                # Preprocessor.pkl which was pickled from __main__ context
+                # Patch __main__ so joblib can deserialize Preprocessor.pkl
                 import __main__
                 __main__.DataPreprocessor = DataPreprocessor
                 __main__.FeatureEngineer = FeatureEngineer
@@ -58,28 +129,109 @@ class TransactionService:
                 models_dir = os.path.abspath(
                     os.path.join(os.path.dirname(__file__), "..", "..", "..", "ml", "models")
                 )
-                cls._predictor = FraudPredictor.load(models_dir)
+                cls._predictor = FraudPredictor.load(
+                    models_dir,
+                    block_threshold=settings.FRAUD_BLOCK_THRESHOLD,
+                )
             except Exception as e:
                 import traceback
                 traceback.print_exc()
-                print(f"  ⚠ ML models not loaded: {e}")
+                print(f"  [WARN] ML models not loaded: {e}")
                 cls._predictor = None
         return cls._predictor
 
     @classmethod
-    def _get_explainer(cls):
-        """Lazy-load the SHAP explainer (singleton)."""
-        if cls._explainer is None:
-            try:
-                from explain import SHAPExplainer  # type: ignore
-                models_dir = os.path.abspath(
-                    os.path.join(os.path.dirname(__file__), "..", "..", "..", "ml", "models")
-                )
-                cls._explainer = SHAPExplainer.load(models_dir)
-            except Exception as e:
-                print(f"  [WARNING] SHAP explainer not loaded: {e}")
-                cls._explainer = None
-        return cls._explainer
+    def _require_predictor_or_fallback(cls):
+        """Return loaded predictor, or fail closed (503) in production."""
+        predictor = cls._get_predictor()
+        if predictor is None and settings.ENVIRONMENT.lower() == "production":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="ML inference models are currently unavailable.",
+            )
+        return predictor
+
+    @staticmethod
+    def _build_ml_payload(tx_id: str, user_id: int, data: dict, default_ts: str) -> dict[str, Any]:
+        """Normalize transaction input for the ML pipeline, including user_id."""
+        payload: dict[str, Any] = {
+            "transaction_id": tx_id,
+            "user_id": str(user_id),
+            "timestamp": data.get("timestamp") or default_ts,
+        }
+        for k, v in data.items():
+            if k in ("timestamp", "user_id", "transaction_id"):
+                continue
+            if isinstance(v, str):
+                payload[k] = v.lower()
+            else:
+                payload[k] = v
+        return payload
+
+    async def _fetch_user_history(self, user_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        """
+        Fetch the most recent `limit` transactions for the user, returned in
+        chronological order (oldest -> newest) for behavioral feature extraction.
+        """
+        history_result = await self.db.execute(
+            select(Transaction)
+            .where(Transaction.user_id == user_id)
+            .order_by(Transaction.timestamp.desc())
+            .limit(limit)
+        )
+        history_txs = list(reversed(history_result.scalars().all()))
+
+        return [
+            {
+                "transaction_id": tx.transaction_id,
+                "user_id": str(user_id),
+                "payment_type": tx.payment_type,
+                "amount": tx.amount,
+                "merchant_category": tx.merchant_category,
+                "merchant_id": tx.merchant_id,
+                "location_city": tx.location_city,
+                "location_lat": tx.location_lat,
+                "location_lng": tx.location_lng,
+                "device_type": tx.device_type,
+                "ip_address": tx.ip_address,
+                "os_type": tx.os_type,
+                "bank_name": tx.bank_name,
+                "timestamp": tx.timestamp.isoformat() if tx.timestamp else None,
+            }
+            for tx in history_txs
+        ]
+
+    @staticmethod
+    def _build_alert(user_id: int, tx_db_id: int, amount: float, risk_score: int, risk_level: str, created_at: datetime) -> Optional[dict[str, Any]]:
+        """Build alert record dict for high-risk or suspicious transactions."""
+        if risk_level == "fraud":
+            return {
+                "user_id": user_id,
+                "transaction_id": tx_db_id,
+                "alert_type": "fraud_detected",
+                "message": (
+                    f"High-risk transaction detected! "
+                    f"Amount: ₹{amount:,.2f} | "
+                    f"Risk Score: {risk_score}/100 | "
+                    f"Status: BLOCKED"
+                ),
+                "is_read": False,
+                "created_at": created_at,
+            }
+        if risk_level == "medium":
+            return {
+                "user_id": user_id,
+                "transaction_id": tx_db_id,
+                "alert_type": "suspicious",
+                "message": (
+                    f"Suspicious transaction flagged. "
+                    f"Amount: ₹{amount:,.2f} | "
+                    f"Risk Score: {risk_score}/100"
+                ),
+                "is_read": False,
+                "created_at": created_at,
+            }
+        return None
 
     async def create_and_predict(
         self,
@@ -87,24 +239,38 @@ class TransactionService:
         data: dict,
         commit: bool = True,
         history_data: list[dict] | None = None,
-        compute_shap: bool | str = True,
     ) -> dict[str, Any]:
         """
-        Full transaction pipeline:
-          1. Create transaction record
-          2. Run ML prediction
-          3. Store prediction + risk score
-          4. Generate alerts if needed
-          5. Log the action
-          6. Return result
-
-        Returns:
-            Dictionary with transaction and prediction details.
+        Full single-transaction pipeline using the unified predict_batch path:
+          1. Validate ML predictor availability (fail closed 503 in prod)
+          2. Fetch recent history chronologically
+          3. Run ML + SHAP prediction off the event loop via asyncio.to_thread
+          4. Persist transaction, prediction, risk score, alert, and log
+          5. Commit cleanly once (if commit=True)
         """
-        tx_id = f"TXN{uuid.uuid4().hex[:8].upper()}"
+        predictor = self._require_predictor_or_fallback()
+        tx_id = f"TXN{uuid.uuid4().hex[:12].upper()}"
         now = datetime.now(timezone.utc)
+        now_naive = now.replace(tzinfo=None)
 
-        # 1. Create transaction record
+        if history_data is None:
+            history_data = await self._fetch_user_history(user.id, limit=50)
+
+        tx_data = self._build_ml_payload(tx_id, user.id, data, now.isoformat())
+
+        if predictor is not None:
+            pred_list = await asyncio.to_thread(
+                predictor.predict_batch, [tx_data], history_data
+            )
+            result = pred_list[0]
+        else:
+            result = _demo_fallback_results([tx_id])[0]
+
+        raw_shap = getattr(result, "feature_contributions", None)
+        if not isinstance(raw_shap, dict):
+            raw_shap = None
+
+        # Persist transaction record with final predicted status
         transaction = Transaction(
             user_id=user.id,
             transaction_id=tx_id,
@@ -119,204 +285,71 @@ class TransactionService:
             ip_address=data["ip_address"],
             os_type=data["os_type"],
             bank_name=data["bank_name"],
-            status="pending",
+            status=result.prediction,
         )
         self.db.add(transaction)
         await self.db.flush()
 
-        # 2. Run ML prediction
-        predictor = self._get_predictor()
-        shap_data = None
-
-        if predictor is not None:
-            tx_data = {
-                "transaction_id": tx_id,
-                "timestamp": data.get("timestamp") or now.isoformat(),
-            }
-            for k, v in data.items():
-                if isinstance(v, str) and k != "timestamp":
-                    tx_data[k] = v.lower()
-                else:
-                    tx_data[k] = v
-            
-            if history_data is None:
-                # Fetch user history (last 50 transactions to build context)
-                history_result = await self.db.execute(
-                    select(Transaction)
-                    .where(Transaction.user_id == user.id)
-                    .order_by(Transaction.timestamp.asc())
-                    .limit(50)
-                )
-                history_txs = history_result.scalars().all()
-                
-                history_data = []
-                for tx in history_txs:
-                    history_data.append({
-                        "transaction_id": tx.transaction_id,
-                        "payment_type": tx.payment_type,
-                        "amount": tx.amount,
-                        "merchant_category": tx.merchant_category,
-                        "merchant_id": tx.merchant_id,
-                        "location_city": tx.location_city,
-                        "location_lat": tx.location_lat,
-                        "location_lng": tx.location_lng,
-                        "device_type": tx.device_type,
-                        "ip_address": tx.ip_address,
-                        "os_type": tx.os_type,
-                        "bank_name": tx.bank_name,
-                        "timestamp": tx.timestamp.isoformat() if tx.timestamp else None,
-                    })
-
-            result = predictor.predict(tx_data, history=history_data)
-
-            # Determine whether to compute SHAP
-            should_compute_shap = (
-                compute_shap is True
-                or (compute_shap == "auto" and (result.risk_level in ("fraud", "medium") or result.risk_score >= 20))
-            )
-
-            # Get SHAP explanation
-            explainer = self._get_explainer() if should_compute_shap else None
-            if explainer is not None:
-                try:
-                    import pandas as pd
-                    # Build feature vector for explanation
-                    preprocessor = predictor.preprocessor
-                    fe = predictor.feature_engineer
-                    
-                    df_current = pd.DataFrame([tx_data])
-                    if history_data:
-                        df_hist = pd.DataFrame(history_data)
-                        df_raw = pd.concat([df_hist, df_current], ignore_index=True)
-                    else:
-                        df_raw = df_current
-                        
-                    df_processed_all = preprocessor.transform(df_raw)
-                    df_features_all = fe.transform(df_processed_all, raw_df=df_raw)
-                    df_features = df_features_all.iloc[[-1]].copy()
-                    
-                    if "is_fraud" in df_features.columns:
-                        df_features = df_features.drop(columns=["is_fraud"])
-
-                    # Add anomaly score
-                    cols_no_anomaly = [c for c in predictor.feature_columns if c != "anomaly_score"]
-                    X = df_features.copy()
-                    for col in cols_no_anomaly:
-                        if col not in X.columns:
-                            X[col] = 0
-                    X = X[cols_no_anomaly]
-                    X["anomaly_score"] = predictor.iso_model.decision_function(X)
-                    for col in predictor.feature_columns:
-                        if col not in X.columns:
-                            X[col] = 0
-                    X = X[predictor.feature_columns]
-
-                    shap_data = explainer.explain_prediction(X)
-                except Exception as e:
-                    print(f"  ⚠ SHAP explanation failed: {e}")
-        else:
-            # Fallback when models not loaded: generate random scores for demo
-            import random
-            result_dict = {
-                "anomaly_score": round(random.uniform(-0.5, 0.5), 4),
-                "is_anomaly": random.random() < 0.1,
-                "fraud_probability": round(random.uniform(0, 0.3), 4),
-                "risk_score": random.randint(5, 35),
-                "risk_level": "safe",
-                "prediction": "approved",
-                "confidence": round(random.uniform(0.7, 0.99), 4),
-                "model_version": "demo",
-            }
-            # Use a simple dataclass-like dict
-            class _Result:
-                pass
-            result = _Result()
-            for k, v in result_dict.items():
-                setattr(result, k, v)
-
-        # 3. Store prediction
         prediction = Prediction(
             transaction_id=transaction.id,
-            anomaly_score=result.anomaly_score,
-            is_anomaly=result.is_anomaly,
-            fraud_probability=result.fraud_probability,
-            risk_score=result.risk_score,
+            anomaly_score=float(result.anomaly_score),
+            is_anomaly=bool(result.is_anomaly),
+            fraud_probability=float(result.fraud_probability),
+            risk_score=int(result.risk_score),
             risk_level=result.risk_level,
             prediction=result.prediction,
-            confidence=result.confidence,
+            confidence=float(result.confidence),
             model_version=result.model_version,
-            shap_explanation=shap_data,
+            shap_explanation=raw_shap,
         )
         self.db.add(prediction)
         await self.db.flush()
 
-        # 4. Store risk score
-        risk_record = RiskScore(
+        self.db.add(RiskScore(
             prediction_id=prediction.id,
-            score=result.risk_score,
+            score=int(result.risk_score),
             risk_level=result.risk_level,
             threshold_applied=settings.FRAUD_BLOCK_THRESHOLD,
+        ))
+
+        alert_dict = self._build_alert(
+            user_id=user.id,
+            tx_db_id=transaction.id,
+            amount=data["amount"],
+            risk_score=int(result.risk_score),
+            risk_level=result.risk_level,
+            created_at=now_naive,
         )
-        self.db.add(risk_record)
+        if alert_dict:
+            self.db.add(Alert(**alert_dict))
 
-        # 5. Update transaction status
-        transaction.status = result.prediction
-        self.db.add(transaction)
-
-        # 6. Create alert if fraud detected
-        if result.risk_level == "fraud":
-            alert = Alert(
-                user_id=user.id,
-                transaction_id=transaction.id,
-                alert_type="fraud_detected",
-                message=(
-                    f"🚨 High-risk transaction detected! "
-                    f"Amount: ₹{data['amount']:,.2f} | "
-                    f"Risk Score: {result.risk_score}/100 | "
-                    f"Status: BLOCKED"
-                ),
-            )
-            self.db.add(alert)
-        elif result.risk_level == "medium":
-            alert = Alert(
-                user_id=user.id,
-                transaction_id=transaction.id,
-                alert_type="suspicious",
-                message=(
-                    f"⚠️ Suspicious transaction flagged. "
-                    f"Amount: ₹{data['amount']:,.2f} | "
-                    f"Risk Score: {result.risk_score}/100"
-                ),
-            )
-            self.db.add(alert)
-
-        # 7. Log
-        log = Log(
+        self.db.add(Log(
             action="prediction",
             user_id=user.id,
             details=json.dumps({
                 "transaction_id": tx_id,
-                "risk_score": result.risk_score,
+                "risk_score": int(result.risk_score),
                 "prediction": result.prediction,
             }),
-        )
-        self.db.add(log)
-        
-        # Commit the transaction to save all records (if not in a batch)
+        ))
+
         if commit:
             await self.db.commit()
 
+        shap_flat, shap_summary = _extract_shap_fields(raw_shap)
+
         return {
             "transaction_id": tx_id,
-            "anomaly_score": result.anomaly_score,
-            "is_anomaly": result.is_anomaly,
-            "fraud_probability": result.fraud_probability,
-            "risk_score": result.risk_score,
+            "anomaly_score": float(result.anomaly_score),
+            "is_anomaly": bool(result.is_anomaly),
+            "fraud_probability": float(result.fraud_probability),
+            "risk_score": int(result.risk_score),
             "risk_level": result.risk_level,
             "prediction": result.prediction,
-            "confidence": result.confidence,
+            "confidence": float(result.confidence),
             "model_version": result.model_version,
-            "shap_explanation": shap_data.get("all_shap_values") if isinstance(shap_data, dict) else None,
+            "shap_explanation": shap_flat,
+            "shap_summary": shap_summary,
             "timestamp": now,
         }
 
@@ -325,15 +358,30 @@ class TransactionService:
         user_id: int,
         page: int = 1,
         per_page: int = 20,
+        search: Optional[str] = None,
+        status_filter: Optional[str] = None,
     ) -> dict:
-        """Get paginated transaction history for a user."""
+        """Get paginated, optionally filtered transaction history for a user."""
         offset = (page - 1) * per_page
+
+        conditions = [Transaction.user_id == user_id]
+        if status_filter:
+            conditions.append(Transaction.status == status_filter)
+        if search and search.strip():
+            pattern = f"%{_escape_like(search.strip().lower())}%"
+            conditions.append(
+                or_(
+                    func.lower(Transaction.transaction_id).like(pattern, escape="\\"),
+                    func.lower(Transaction.merchant_id).like(pattern, escape="\\"),
+                    func.lower(Transaction.merchant_category).like(pattern, escape="\\"),
+                    func.lower(Transaction.location_city).like(pattern, escape="\\"),
+                    func.lower(Transaction.bank_name).like(pattern, escape="\\"),
+                )
+            )
 
         # Total count
         count_result = await self.db.execute(
-            select(func.count()).select_from(Transaction).where(
-                Transaction.user_id == user_id
-            )
+            select(func.count()).select_from(Transaction).where(*conditions)
         )
         total = count_result.scalar() or 0
 
@@ -341,7 +389,7 @@ class TransactionService:
         result = await self.db.execute(
             select(Transaction)
             .options(selectinload(Transaction.prediction))
-            .where(Transaction.user_id == user_id)
+            .where(*conditions)
             .order_by(Transaction.timestamp.desc())
             .offset(offset)
             .limit(per_page)
@@ -350,7 +398,9 @@ class TransactionService:
 
         items = []
         for tx in transactions:
-            tx_dict = {
+            shap_raw = tx.prediction.shap_explanation if tx.prediction else None
+            shap_flat, shap_summary = _extract_shap_fields(shap_raw)
+            items.append({
                 "id": tx.id,
                 "transaction_id": tx.transaction_id,
                 "payment_type": tx.payment_type,
@@ -363,9 +413,9 @@ class TransactionService:
                 "timestamp": tx.timestamp,
                 "risk_score": tx.prediction.risk_score if tx.prediction else None,
                 "risk_level": tx.prediction.risk_level if tx.prediction else None,
-                "shap_explanation": tx.prediction.shap_explanation.get("all_shap_values") if tx.prediction and isinstance(tx.prediction.shap_explanation, dict) else None,
-            }
-            items.append(tx_dict)
+                "shap_explanation": shap_flat,
+                "shap_summary": shap_summary,
+            })
 
         return {
             "transactions": items,
@@ -374,43 +424,97 @@ class TransactionService:
             "per_page": per_page,
         }
 
-    async def get_dashboard_stats(self, user_id: int) -> dict:
-        """Generate dashboard statistics for a user."""
-        # Total transactions
-        total_result = await self.db.execute(
+    async def review_transaction(
+        self,
+        user: User,
+        transaction_id: str,
+        decision: str,
+        comment: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Manually approve or block a transaction and record analyst feedback."""
+        result = await self.db.execute(
+            select(Transaction)
+            .options(selectinload(Transaction.prediction))
+            .where(Transaction.transaction_id == transaction_id)
+        )
+        tx = result.scalar_one_or_none()
+
+        if tx is None or (tx.user_id != user.id and user.role not in ("admin", "analyst")):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Transaction not found",
+            )
+
+        if decision == "approve":
+            new_status = "approved"
+            correct_label = 0
+        else:
+            new_status = "blocked"
+            correct_label = 1
+
+        previous_status = tx.status
+        tx.status = new_status
+
+        feedback_recorded = False
+        if tx.prediction is not None:
+            self.db.add(Feedback(
+                prediction_id=tx.prediction.id,
+                user_id=user.id,
+                correct_label=correct_label,
+                comment=comment,
+            ))
+            feedback_recorded = True
+
+        self.db.add(Log(
+            action="transaction_review",
+            user_id=user.id,
+            details=json.dumps({
+                "transaction_id": tx.transaction_id,
+                "previous_status": previous_status,
+                "new_status": new_status,
+                "decision": decision,
+                "comment": comment,
+            }),
+        ))
+
+        await self.db.commit()
+
+        return {
+            "transaction_id": tx.transaction_id,
+            "status": new_status,
+            "decision": decision,
+            "feedback_recorded": feedback_recorded,
+            "comment": comment,
+        }
+
+    async def get_dashboard_stats(self, user_id: int, time_range: str = "7d") -> dict:
+        """Generate dashboard statistics and real time-bucketed activity series."""
+        total = (await self.db.execute(
             select(func.count()).select_from(Transaction).where(
                 Transaction.user_id == user_id
             )
-        )
-        total = total_result.scalar() or 0
+        )).scalar() or 0
 
-        # Fraud count
-        fraud_result = await self.db.execute(
+        total_fraud = (await self.db.execute(
             select(func.count()).select_from(Transaction).where(
                 Transaction.user_id == user_id,
                 Transaction.status == "blocked",
             )
-        )
-        total_fraud = fraud_result.scalar() or 0
+        )).scalar() or 0
 
-        # Approved count
-        approved_result = await self.db.execute(
+        total_approved = (await self.db.execute(
             select(func.count()).select_from(Transaction).where(
                 Transaction.user_id == user_id,
                 Transaction.status == "approved",
             )
-        )
-        total_approved = approved_result.scalar() or 0
+        )).scalar() or 0
 
-        # Average risk score
-        avg_result = await self.db.execute(
+        avg_risk = (await self.db.execute(
             select(func.avg(Prediction.risk_score))
             .join(Transaction)
             .where(Transaction.user_id == user_id)
-        )
-        avg_risk = avg_result.scalar() or 0.0
+        )).scalar() or 0.0
 
-        # Recent alerts
         alerts_result = await self.db.execute(
             select(Alert)
             .where(Alert.user_id == user_id)
@@ -428,7 +532,6 @@ class TransactionService:
             for a in alerts_result.scalars().all()
         ]
 
-        # Risk distribution
         risk_dist = {"safe": 0, "medium": 0, "fraud": 0}
         dist_result = await self.db.execute(
             select(Prediction.risk_level, func.count())
@@ -440,7 +543,65 @@ class TransactionService:
             if level in risk_dist:
                 risk_dist[level] = count
 
-        # Model metrics from file
+        # Compute real time-bucketed daily/hourly series in Python (SQLite + Postgres safe)
+        now_utc = datetime.now(timezone.utc)
+        buckets: dict[str, dict[str, Any]] = {}
+
+        if time_range == "24h":
+            start_utc = now_utc.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
+            for i in range(24):
+                bucket_dt = start_utc + timedelta(hours=i)
+                key = bucket_dt.strftime("%Y-%m-%d %H:00")
+                buckets[key] = {
+                    "date": bucket_dt.strftime("%H:00"),
+                    "approved": 0,
+                    "blocked": 0,
+                    "review": 0,
+                    "volume": 0.0,
+                }
+        else:
+            days = 30 if time_range == "30d" else 7
+            start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+            for i in range(days):
+                bucket_dt = start_utc + timedelta(days=i)
+                key = bucket_dt.strftime("%Y-%m-%d")
+                buckets[key] = {
+                    "date": key,
+                    "approved": 0,
+                    "blocked": 0,
+                    "review": 0,
+                    "volume": 0.0,
+                }
+
+        cutoff_param = start_utc.replace(tzinfo=None) if "sqlite" in settings.DATABASE_URL.lower() else start_utc
+        window_rows = (await self.db.execute(
+            select(Transaction.timestamp, Transaction.status, Transaction.amount)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.timestamp >= cutoff_param,
+            )
+        )).all()
+
+        for ts, tx_status, amount in window_rows:
+            if ts is None:
+                continue
+            ts_utc = _normalize_utc(ts)
+            if time_range == "24h":
+                key = ts_utc.strftime("%Y-%m-%d %H:00")
+            else:
+                key = ts_utc.strftime("%Y-%m-%d")
+            bucket = buckets.get(key)
+            if bucket is None:
+                continue
+            if tx_status == "approved":
+                bucket["approved"] += 1
+            elif tx_status == "blocked":
+                bucket["blocked"] += 1
+            elif tx_status == "review":
+                bucket["review"] += 1
+            bucket["volume"] = round(bucket["volume"] + float(amount or 0.0), 2)
+
+        daily_transactions = list(buckets.values())
         model_metrics = self._load_model_metrics()
 
         return {
@@ -451,7 +612,7 @@ class TransactionService:
             "fraud_rate": round(total_fraud / max(total, 1), 4),
             "avg_risk_score": round(float(avg_risk), 2),
             "recent_alerts": recent_alerts,
-            "daily_transactions": [],  # Populated by frontend with historical data
+            "daily_transactions": daily_transactions,
             "risk_distribution": risk_dist,
             "model_metrics": model_metrics,
         }
@@ -461,54 +622,19 @@ class TransactionService:
         user: User,
         transactions: list[dict],
     ) -> dict[str, Any]:
-        """
-        Process a batch of transactions through the ML pipeline.
-
-        Args:
-            user: Authenticated user making the request.
-            transactions: List of transaction dicts (each matching TransactionCreate).
-
-        Returns:
-            Dict with 'summary' (aggregate stats) and 'results' (per-row predictions).
-        """
-        # Pre-fetch user history ONCE for the entire batch
-        history_result = await self.db.execute(
-            select(Transaction)
-            .where(Transaction.user_id == user.id)
-            .order_by(Transaction.timestamp.asc())
-            .limit(50)
-        )
-        history_txs = history_result.scalars().all()
-        history_data = [
-            {
-                "transaction_id": tx.transaction_id,
-                "payment_type": tx.payment_type,
-                "amount": tx.amount,
-                "merchant_category": tx.merchant_category,
-                "merchant_id": tx.merchant_id,
-                "location_city": tx.location_city,
-                "location_lat": tx.location_lat,
-                "location_lng": tx.location_lng,
-                "device_type": tx.device_type,
-                "ip_address": tx.ip_address,
-                "os_type": tx.os_type,
-                "bank_name": tx.bank_name,
-                "timestamp": tx.timestamp.isoformat() if tx.timestamp else None,
-            }
-            for tx in history_txs
-        ]
+        """Process a batch of transactions through the unified ML + SHAP pipeline."""
+        predictor = self._require_predictor_or_fallback()
+        history_data = await self._fetch_user_history(user.id, limit=50)
 
         now = datetime.now(timezone.utc)
         now_naive = now.replace(tzinfo=None)
-        predictor = self._get_predictor()
 
-        # Prepare transaction rows and normalized ML payloads
         tx_ids: list[str] = []
         tx_rows: list[dict[str, Any]] = []
         tx_payloads: list[dict[str, Any]] = []
 
         for data in transactions:
-            tx_id = f"TXN{uuid.uuid4().hex[:8].upper()}"
+            tx_id = f"TXN{uuid.uuid4().hex[:12].upper()}"
             tx_ids.append(tx_id)
 
             tx_rows.append({
@@ -528,43 +654,21 @@ class TransactionService:
                 "status": "pending",
             })
 
-            payload: dict[str, Any] = {
-                "transaction_id": tx_id,
-                "timestamp": data.get("timestamp") or now.isoformat(),
-            }
-            for k, v in data.items():
-                if isinstance(v, str) and k != "timestamp":
-                    payload[k] = v.lower()
-                else:
-                    payload[k] = v
-            tx_payloads.append(payload)
+            tx_payloads.append(
+                self._build_ml_payload(tx_id, user.id, data, now.isoformat())
+            )
 
-        # Run vectorized batch ML inference ONCE for the whole batch
+        # Run vectorized batch ML + SHAP inference off the event loop
         if predictor is not None:
-            pred_results = predictor.predict_batch(tx_payloads, history=history_data)
+            pred_results = await asyncio.to_thread(
+                predictor.predict_batch, tx_payloads, history_data
+            )
         else:
-            import random
-            class _Result:
-                pass
-            pred_results = []
-            for tx_id in tx_ids:
-                r = _Result()
-                r.transaction_id = tx_id
-                r.anomaly_score = round(random.uniform(-0.5, 0.5), 4)
-                r.is_anomaly = random.random() < 0.1
-                r.fraud_probability = round(random.uniform(0, 0.3), 4)
-                r.risk_score = random.randint(5, 35)
-                r.risk_level = "safe"
-                r.prediction = "approved"
-                r.confidence = round(random.uniform(0.7, 0.99), 4)
-                r.model_version = "demo"
-                pred_results.append(r)
+            pred_results = _demo_fallback_results(tx_ids)
 
-        # Set final statuses before inserting to avoid extra UPDATE round-trips
         for tx_row, pred_res in zip(tx_rows, pred_results):
             tx_row["status"] = pred_res.prediction
 
-        # Single multi-row bulk INSERT for transactions (works fast on Postgres & SQLite)
         tx_res = await self.db.execute(
             insert(Transaction)
             .values(tx_rows)
@@ -572,9 +676,13 @@ class TransactionService:
         )
         tx_id_map: dict[str, int] = {row[1]: row[0] for row in tx_res.all()}
 
-        # Single multi-row bulk INSERT for predictions
         pred_rows: list[dict[str, Any]] = []
+        raw_shaps: list[Optional[dict[str, Any]]] = []
         for tx_id, pred_res in zip(tx_ids, pred_results):
+            raw_shap = getattr(pred_res, "feature_contributions", None)
+            if not isinstance(raw_shap, dict):
+                raw_shap = None
+            raw_shaps.append(raw_shap)
             pred_rows.append({
                 "transaction_id": tx_id_map[tx_id],
                 "anomaly_score": float(pred_res.anomaly_score),
@@ -585,7 +693,7 @@ class TransactionService:
                 "prediction": pred_res.prediction,
                 "confidence": float(pred_res.confidence),
                 "model_version": pred_res.model_version,
-                "shap_explanation": None,
+                "shap_explanation": raw_shap,
                 "created_at": now_naive,
             })
 
@@ -596,7 +704,6 @@ class TransactionService:
         )
         pred_id_map: dict[int, int] = {row[1]: row[0] for row in pred_res_db.all()}
 
-        # Build bulk risk scores, alerts, logs, and response payloads
         risk_rows: list[dict[str, Any]] = []
         alert_rows: list[dict[str, Any]] = []
         log_rows: list[dict[str, Any]] = []
@@ -606,7 +713,7 @@ class TransactionService:
         total_flagged = 0
         risk_scores: list[int] = []
 
-        for data, tx_id, pred_res in zip(transactions, tx_ids, pred_results):
+        for data, tx_id, pred_res, raw_shap in zip(transactions, tx_ids, pred_results, raw_shaps):
             tx_db_id = tx_id_map[tx_id]
             pred_db_id = pred_id_map[tx_db_id]
             score_int = int(pred_res.risk_score)
@@ -619,33 +726,16 @@ class TransactionService:
                 "created_at": now_naive,
             })
 
-            if pred_res.risk_level == "fraud":
-                alert_rows.append({
-                    "user_id": user.id,
-                    "transaction_id": tx_db_id,
-                    "alert_type": "fraud_detected",
-                    "message": (
-                        f"🚨 High-risk transaction detected! "
-                        f"Amount: ₹{data['amount']:,.2f} | "
-                        f"Risk Score: {score_int}/100 | "
-                        f"Status: BLOCKED"
-                    ),
-                    "is_read": False,
-                    "created_at": now_naive,
-                })
-            elif pred_res.risk_level == "medium":
-                alert_rows.append({
-                    "user_id": user.id,
-                    "transaction_id": tx_db_id,
-                    "alert_type": "suspicious",
-                    "message": (
-                        f"⚠️ Suspicious transaction flagged. "
-                        f"Amount: ₹{data['amount']:,.2f} | "
-                        f"Risk Score: {score_int}/100"
-                    ),
-                    "is_read": False,
-                    "created_at": now_naive,
-                })
+            alert_dict = self._build_alert(
+                user_id=user.id,
+                tx_db_id=tx_db_id,
+                amount=data["amount"],
+                risk_score=score_int,
+                risk_level=pred_res.risk_level,
+                created_at=now_naive,
+            )
+            if alert_dict:
+                alert_rows.append(alert_dict)
 
             log_rows.append({
                 "action": "prediction",
@@ -667,6 +757,7 @@ class TransactionService:
                 total_flagged += 1
 
             risk_scores.append(score_int)
+            shap_flat, shap_summary = _extract_shap_fields(raw_shap)
 
             results.append({
                 "transaction_id": tx_id,
@@ -678,7 +769,8 @@ class TransactionService:
                 "prediction": pred_res.prediction,
                 "confidence": float(pred_res.confidence),
                 "model_version": pred_res.model_version,
-                "shap_explanation": None,
+                "shap_explanation": shap_flat,
+                "shap_summary": shap_summary,
                 "timestamp": now,
             })
 
@@ -689,14 +781,15 @@ class TransactionService:
             await self.db.execute(insert(Log).values(log_rows))
             await self.db.commit()
         except Exception as e:
-            print(f"  ⚠ Batch DB commit failed: {e}")
+            print(f"  [WARN] Batch DB commit failed: {e}")
             await self.db.rollback()
             raise
 
         total = len(results)
         avg_risk = sum(risk_scores) / max(len(risk_scores), 1)
         max_risk = max(risk_scores) if risk_scores else 0
-        fraud_rate = (total_blocked + total_flagged) / max(total, 1)
+        fraud_rate = total_blocked / max(total, 1)
+        flagged_rate = total_flagged / max(total, 1)
 
         return {
             "summary": {
@@ -707,6 +800,7 @@ class TransactionService:
                 "avg_risk_score": round(avg_risk, 2),
                 "max_risk_score": max_risk,
                 "fraud_rate": round(fraud_rate, 4),
+                "flagged_rate": round(flagged_rate, 4),
             },
             "results": results,
         }
